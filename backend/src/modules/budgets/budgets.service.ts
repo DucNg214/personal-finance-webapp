@@ -7,6 +7,7 @@ import { CreateBudgetDto } from './dto/create-budget.dto.js';
 import { UpdateBudgetDto } from './dto/update-budget.dto.js';
 
 export interface BudgetAlert {
+  currency: string;
   budgetId: number;
   categoryId: number;
   categoryName: string;
@@ -21,9 +22,33 @@ export interface BudgetAlert {
 
 type BudgetWithCategory = Budget & { category: Category };
 
+import { FxService } from '../finance/fx.service.js';
+import {
+  checkPrecision,
+  dateOnly,
+  dateRange,
+  invalid,
+  vnDay,
+  zero,
+} from '../../common/finance.js';
+
+function validatePeriod(start: Date, end: Date, period: string) {
+  const expected = new Date(start);
+  if (period === 'MONTHLY') {
+    if (start.getUTCDate() !== 1) invalid('Ngân sách tháng bắt đầu vào ngày 1');
+    expected.setUTCMonth(start.getUTCMonth() + 1, 0);
+  } else {
+    if (start.getUTCDay() !== 1) invalid('Ngân sách tuần bắt đầu vào thứ Hai');
+    expected.setUTCDate(start.getUTCDate() + 6);
+  }
+  if (+end !== +expected) invalid('Ngày kết thúc không khớp kỳ ngân sách');
+}
 @Injectable()
 export class BudgetsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly fx: FxService,
+  ) {}
 
   async create(userId: number, dto: CreateBudgetDto) {
     const startDate = this.toDateOnly(dto.startDate);
@@ -37,6 +62,8 @@ export class BudgetsService {
       );
     }
 
+    validatePeriod(startDate, endDate, dto.period);
+    checkPrecision(new Prisma.Decimal(dto.amount), dto.currency ?? 'VND');
     const category = await this.prisma.category.findFirst({
       where: {
         id: dto.categoryId,
@@ -61,25 +88,28 @@ export class BudgetsService {
       );
     }
 
-    await this.assertNoOverlappingBudget(
-      userId,
-      dto.categoryId,
-      startDate,
-      endDate,
-    );
-
-    const budget = await this.prisma.budget.create({
-      data: {
+    const budget = await this.prisma.$transaction(async (tx) => {
+      await this.assertNoOverlappingBudget(
+        tx,
         userId,
-        categoryId: dto.categoryId,
-        amount: new Prisma.Decimal(dto.amount.toString()),
-        period: dto.period,
+        dto.categoryId,
         startDate,
         endDate,
-      },
-      include: { category: true },
-    });
+      );
 
+      return tx.budget.create({
+        data: {
+          userId,
+          categoryId: dto.categoryId,
+          amount: new Prisma.Decimal(dto.amount.toString()),
+          period: dto.period,
+          currency: dto.currency ?? 'VND',
+          startDate,
+          endDate,
+        },
+        include: { category: true },
+      });
+    });
     return this.enrichBudgetWithProgress(userId, budget);
   }
 
@@ -92,7 +122,6 @@ export class BudgetsService {
 
     const allCategories = await this.prisma.category.findMany({
       where: {
-        deletedAt: null,
         OR: [{ userId: null }, { userId }],
       },
       select: { id: true, parentId: true },
@@ -133,27 +162,33 @@ export class BudgetsService {
       );
     }
 
-    await this.assertNoOverlappingBudget(
-      userId,
-      existing.categoryId,
-      startDate,
-      endDate,
-      existing.id,
-    );
-
-    const updated = await this.prisma.budget.update({
-      where: { id: existing.id },
-      data: {
-        ...(dto.amount !== undefined
-          ? { amount: new Prisma.Decimal(dto.amount.toString()) }
-          : {}),
-        ...(dto.period !== undefined ? { period: dto.period } : {}),
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await this.assertNoOverlappingBudget(
+        tx,
+        userId,
+        existing.categoryId,
         startDate,
         endDate,
-      },
-      include: { category: true },
-    });
+        existing.id,
+      );
 
+      if (dto.period || dto.startDate || dto.endDate)
+        validatePeriod(startDate, endDate, dto.period ?? existing.period);
+      if (dto.amount !== undefined)
+        checkPrecision(new Prisma.Decimal(dto.amount), existing.currency);
+      return tx.budget.update({
+        where: { id: existing.id },
+        data: {
+          ...(dto.amount !== undefined
+            ? { amount: new Prisma.Decimal(dto.amount.toString()) }
+            : {}),
+          ...(dto.period !== undefined ? { period: dto.period } : {}),
+          startDate,
+          endDate,
+        },
+        include: { category: true },
+      });
+    });
     return this.enrichBudgetWithProgress(userId, updated);
   }
 
@@ -181,7 +216,6 @@ export class BudgetsService {
   ): Promise<BudgetAlert | null> {
     const allCategories = await this.prisma.category.findMany({
       where: {
-        deletedAt: null,
         OR: [{ userId: null }, { userId }],
       },
       select: { id: true, parentId: true },
@@ -219,6 +253,7 @@ export class BudgetsService {
       if (progress.percentage >= 80) {
         const alert: BudgetAlert = {
           budgetId: budget.id,
+          currency: budget.currency,
           categoryId: budget.categoryId,
           categoryName: budget.category.name,
           budgetAmount: budget.amount.toString(),
@@ -250,7 +285,6 @@ export class BudgetsService {
       cachedCategories ??
       (await this.prisma.category.findMany({
         where: {
-          deletedAt: null,
           OR: [{ userId: null }, { userId }],
         },
         select: { id: true, parentId: true },
@@ -264,21 +298,27 @@ export class BudgetsService {
     const startStr = budget.startDate.toISOString().slice(0, 10);
     const endStr = budget.endDate.toISOString().slice(0, 10);
 
-    const aggregate = await this.prisma.transaction.aggregate({
+    const entries = await this.prisma.transaction.findMany({
       where: {
         userId,
         deletedAt: null,
-        type: TransactionType.EXPENSE,
+        OR: [{ type: 'EXPENSE' }, { isCardRefund: true }],
         categoryId: { in: categoryIds },
-        transactionDate: {
-          gte: new Date(`${startStr}T00:00:00.000+07:00`),
-          lte: new Date(`${endStr}T23:59:59.999+07:00`),
-        },
+        transactionDate: dateRange(startStr, endStr),
       },
-      _sum: { amount: true },
+      include: { wallet: { select: { currency: true } } },
     });
-
-    const spentDecimal = aggregate._sum.amount ?? new Prisma.Decimal(0);
+    const convert = this.fx.converter(budget.currency);
+    const values = await Promise.all(
+      entries.map((r) =>
+        convert(
+          r.type === 'INCOME' ? r.amount.neg() : r.amount,
+          r.wallet.currency,
+          vnDay(r.transactionDate),
+        ),
+      ),
+    );
+    const spentDecimal = values.reduce((a, v) => a.plus(v), zero);
     const remainingDecimal = budget.amount.minus(spentDecimal);
 
     const percentageDecimal = budget.amount.gt(new Prisma.Decimal(0))
@@ -300,13 +340,15 @@ export class BudgetsService {
   }
 
   private async assertNoOverlappingBudget(
+    tx: Prisma.TransactionClient,
     userId: number,
     categoryId: number,
     startDate: Date,
     endDate: Date,
     excludeBudgetId?: number,
   ): Promise<void> {
-    const conflict = await this.prisma.budget.findFirst({
+    await tx.$queryRaw`SELECT id FROM users WHERE id=${userId} FOR UPDATE`;
+    const conflict = await tx.budget.findFirst({
       where: {
         userId,
         categoryId,
@@ -375,8 +417,7 @@ export class BudgetsService {
   }
 
   private toDateOnly(raw: string): Date {
-    const datePart = raw.slice(0, 10);
-    return new Date(`${datePart}T00:00:00.000Z`);
+    return dateOnly(raw);
   }
 
   private toVnDateOnly(date: Date): Date {

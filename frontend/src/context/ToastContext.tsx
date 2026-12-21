@@ -1,13 +1,6 @@
 import { AlertTriangle, CheckCircle2, X, XCircle } from 'lucide-react';
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useState,
-  type ReactNode,
-} from 'react';
-
-type ToastVariant = 'success' | 'warning' | 'error';
+import { useCallback, useState, type ReactNode } from 'react';
+import { ToastContext, type ToastVariant } from './toastContextStore';
 
 interface ToastItem {
   id: string;
@@ -15,17 +8,6 @@ interface ToastItem {
   title: string;
   description?: string;
 }
-
-interface ToastContextValue {
-  showToast: (
-    variant: ToastVariant,
-    title: string,
-    description?: string,
-    durationMs?: number,
-  ) => void;
-}
-
-const ToastContext = createContext<ToastContextValue | undefined>(undefined);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -51,7 +33,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={{ showToast }}>
       {children}
-      <div className="fixed right-4 top-4 z-50 flex w-full max-w-sm flex-col gap-2.5">
+      <div className="pointer-events-none fixed inset-x-4 bottom-4 z-50 flex max-w-sm flex-col gap-2.5 sm:left-auto sm:right-4">
         {toasts.map((toast) => {
           const styles =
             toast.variant === 'success'
@@ -77,7 +59,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           return (
             <div
               key={toast.id}
-              className={`flex items-start gap-3 rounded-xl border p-4 shadow-lg transition-all ${styles}`}
+              role="status"
+              className={`pointer-events-auto flex items-start gap-3 rounded-xl border p-4 shadow-lg transition-all ${styles}`}
             >
               <Icon className={`mt-0.5 h-5 w-5 shrink-0 ${iconColor}`} />
               <div className="min-w-0 flex-1">
@@ -90,6 +73,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               </div>
               <button
                 type="button"
+                aria-label="Đóng thông báo"
                 onClick={() => removeToast(toast.id)}
                 className="rounded p-0.5 opacity-60 hover:opacity-100"
               >
@@ -101,12 +85,4 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       </div>
     </ToastContext.Provider>
   );
-}
-
-export function useToast() {
-  const ctx = useContext(ToastContext);
-  if (!ctx) {
-    throw new Error('useToast must be used inside ToastProvider');
-  }
-  return ctx;
 }

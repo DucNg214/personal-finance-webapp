@@ -1,8 +1,8 @@
 import { ArrowLeftRight, Sparkles } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { useToast } from '../context/ToastContext';
+import { useAuth } from '../context/authContextStore';
+import { useToast } from '../context/toastContextStore';
 import { extractErrorMessage } from '../utils/format';
 
 export default function AuthPage() {
@@ -85,10 +85,10 @@ export default function AuthPage() {
         <form onSubmit={handleSubmit} className="space-y-4">
           {mode === 'register' && (
             <div>
-              <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
+              <label htmlFor="AuthPage-1" className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
                 Họ và tên
               </label>
-              <input
+              <input id="AuthPage-1"
                 type="text"
                 required
                 value={fullName}
@@ -100,10 +100,10 @@ export default function AuthPage() {
           )}
 
           <div>
-            <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
+            <label htmlFor="AuthPage-2" className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
               Email
             </label>
-            <input
+            <input id="AuthPage-2"
               type="email"
               required
               value={email}
@@ -114,13 +114,13 @@ export default function AuthPage() {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
+            <label htmlFor="AuthPage-3" className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
               Mật khẩu
             </label>
-            <input
+            <input id="AuthPage-3"
               type="password"
               required
-              minLength={6}
+              minLength={mode==='register'?12:1}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••"

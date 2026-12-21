@@ -1,5 +1,19 @@
-import { Body, Controller, Get, Patch, Put, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Patch,
+  Put,
+  Req,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import type { Request, Response } from 'express';
+import {
+  REFRESH_COOKIE_NAME,
+  refreshCookieOptions,
+} from '../auth/auth-cookie.js';
 import { CurrentUser } from '../common/decorators/current-user.decorator.js';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard.js';
 import type { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface.js';
@@ -28,10 +42,16 @@ export class UsersController {
   }
 
   @Patch('me/password')
-  changePassword(
+  async changePassword(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: ChangePasswordDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return this.usersService.changePassword(user.id, dto);
+    const result = await this.usersService.changePassword(user.id, dto);
+    if (req.get('x-fintrack-client') === 'web') {
+      res.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions());
+    }
+    return result;
   }
 }

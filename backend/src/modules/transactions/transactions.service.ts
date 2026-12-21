@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { Prisma, TransactionType } from '@prisma/client';
 import { BusinessException } from '../../common/exceptions/business.exception.js';
 import { ErrorCode } from '../../common/exceptions/error-codes.enum.js';
@@ -9,8 +9,19 @@ import { CreateTransactionDto } from './dto/create-transaction.dto.js';
 import { QueryTransactionDto } from './dto/query-transaction.dto.js';
 import { UpdateTransactionDto } from './dto/update-transaction.dto.js';
 
+import {
+  applyDelta,
+  checkPrecision,
+  dateRange,
+  financialDate,
+  lockWallets,
+  zero,
+} from '../../common/finance.js';
+
+import { rebuildStatementAllocations } from '../finance/card-statement.service.js';
 @Injectable()
 export class TransactionsService {
+  private readonly logger = new Logger(TransactionsService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly budgetsService: BudgetsService,
@@ -20,51 +31,32 @@ export class TransactionsService {
   async create(userId: number, dto: CreateTransactionDto) {
     const amount = new Prisma.Decimal(dto.amount.toString());
     const transactionDate = dto.transactionDate
-      ? new Date(dto.transactionDate)
+      ? financialDate(dto.transactionDate)
       : new Date();
 
     const created = await this.prisma.$transaction(async (tx) => {
-      const wallet = await tx.wallet.findFirst({
-        where: {
-          id: dto.walletId,
-          userId,
-          deletedAt: null,
-        },
-      });
+      const wallet = (await lockWallets(tx, userId, [dto.walletId])).get(
+        dto.walletId,
+      )!;
+      await this.validateCategory(
+        tx,
+        userId,
+        dto.categoryId,
+        wallet.type === 'CREDIT_CARD' ? 'EXPENSE' : dto.type,
+      );
+      checkPrecision(amount, wallet.currency);
+      await applyDelta(
+        tx,
+        wallet,
+        dto.type === 'INCOME' ? amount : amount.neg(),
+        transactionDate,
+      );
 
-      if (!wallet) {
-        throw new BusinessException(
-          ErrorCode.WALLET_NOT_FOUND,
-          `Không tìm thấy ví với id ${dto.walletId}`,
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      await this.validateCategory(tx, userId, dto.categoryId, dto.type);
-
-      let nextBalance: Prisma.Decimal;
-      if (dto.type === TransactionType.INCOME) {
-        nextBalance = wallet.balance.plus(amount);
-      } else {
-        if (!wallet.balance.gte(amount)) {
-          throw new BusinessException(
-            ErrorCode.INSUFFICIENT_BALANCE,
-            'Số dư ví không đủ để thực hiện giao dịch chi tiêu',
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-        nextBalance = wallet.balance.minus(amount);
-      }
-
-      await tx.wallet.update({
-        where: { id: wallet.id },
-        data: { balance: nextBalance },
-      });
-
-      return tx.transaction.create({
+      const entry = await tx.transaction.create({
         data: {
           userId,
           walletId: wallet.id,
+          isCardRefund: wallet.type === 'CREDIT_CARD' && dto.type === 'INCOME',
           categoryId: dto.categoryId,
           type: dto.type,
           amount,
@@ -76,16 +68,22 @@ export class TransactionsService {
           category: true,
         },
       });
+      if (wallet.type === 'CREDIT_CARD')
+        await rebuildStatementAllocations(tx, wallet.id);
+      return entry;
     });
 
     await this.invalidateAnalyticsCache(userId);
 
     if (created.type === TransactionType.EXPENSE) {
-      const budgetAlert = await this.budgetsService.checkBudgetAlert(
-        userId,
-        created.categoryId,
-        created.transactionDate,
-      );
+      const budgetAlert = await this.budgetsService
+        .checkBudgetAlert(userId, created.categoryId, created.transactionDate)
+        .catch((error) => {
+          this.logger.warn(
+            'Không thể tải cảnh báo sau ghi sổ: ' + String(error),
+          );
+          return null;
+        });
       if (budgetAlert) {
         return { ...created, budgetAlert };
       }
@@ -110,10 +108,7 @@ export class TransactionsService {
     };
 
     if (query.fromDate || query.toDate) {
-      where.transactionDate = {
-        ...(query.fromDate ? { gte: new Date(query.fromDate) } : {}),
-        ...(query.toDate ? { lte: new Date(query.toDate) } : {}),
-      };
+      where.transactionDate = dateRange(query.fromDate, query.toDate);
     }
 
     if (query.minAmount !== undefined || query.maxAmount !== undefined) {
@@ -164,6 +159,7 @@ export class TransactionsService {
 
   async update(userId: number, id: number, dto: UpdateTransactionDto) {
     const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM transactions WHERE id=${id} AND user_id=${userId} FOR UPDATE`;
       const existing = await tx.transaction.findFirst({
         where: {
           id,
@@ -188,92 +184,51 @@ export class TransactionsService {
           ? new Prisma.Decimal(dto.amount.toString())
           : existing.amount;
       const targetNote =
-        dto.note !== undefined ? dto.note.trim() : existing.note;
+        dto.note !== undefined ? dto.note?.trim() || null : existing.note;
       const targetDate =
         dto.transactionDate !== undefined
-          ? new Date(dto.transactionDate)
+          ? financialDate(dto.transactionDate)
           : existing.transactionDate;
 
-      await this.validateCategory(tx, userId, targetCategoryId, targetType);
-
-      // 1. Revert old transaction's effect on old wallet
-      const oldWallet = await tx.wallet.findFirst({
-        where: {
-          id: existing.walletId,
-          userId,
-          deletedAt: null,
-        },
-      });
-
-      if (!oldWallet) {
-        throw new BusinessException(
-          ErrorCode.WALLET_NOT_FOUND,
-          `Không tìm thấy ví cũ với id ${existing.walletId}`,
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      const revertedOldBalance =
-        existing.type === TransactionType.INCOME
-          ? oldWallet.balance.minus(existing.amount)
-          : oldWallet.balance.plus(existing.amount);
-
-      if (
-        targetWalletId !== existing.walletId &&
-        revertedOldBalance.lt(new Prisma.Decimal(0))
-      ) {
-        throw new BusinessException(
-          ErrorCode.INSUFFICIENT_BALANCE,
-          'Số dư ví cũ không đủ để hoàn tác giao dịch thu nhập trước đó',
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-
-      await tx.wallet.update({
-        where: { id: oldWallet.id },
-        data: { balance: revertedOldBalance },
-      });
-
-      // 2. Apply new transaction's effect on target wallet (re-read inside tx)
-      const targetWallet = await tx.wallet.findFirst({
-        where: {
-          id: targetWalletId,
-          userId,
-          deletedAt: null,
-        },
-      });
-
-      if (!targetWallet) {
-        throw new BusinessException(
-          ErrorCode.WALLET_NOT_FOUND,
-          `Không tìm thấy ví với id ${targetWalletId}`,
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      let finalTargetBalance: Prisma.Decimal;
-      if (targetType === TransactionType.INCOME) {
-        finalTargetBalance = targetWallet.balance.plus(targetAmount);
+      const wallets = await lockWallets(tx, userId, [
+        existing.walletId,
+        targetWalletId,
+      ]);
+      const oldWallet = wallets.get(existing.walletId)!;
+      const target = wallets.get(targetWalletId)!;
+      const legacyIncome =
+        existing.type === 'INCOME' &&
+        !existing.isCardRefund &&
+        targetType === 'INCOME' &&
+        targetWalletId === existing.walletId;
+      const refund =
+        target.type === 'CREDIT_CARD' &&
+        targetType === 'INCOME' &&
+        !legacyIncome;
+      await this.validateCategory(
+        tx,
+        userId,
+        targetCategoryId,
+        refund ? 'EXPENSE' : targetType,
+      );
+      if (!targetAmount.eq(existing.amount) || target.id !== oldWallet.id)
+        checkPrecision(targetAmount, target.currency);
+      const undo =
+        existing.type === 'INCOME' ? existing.amount.neg() : existing.amount;
+      const next = targetType === 'INCOME' ? targetAmount : targetAmount.neg();
+      if (oldWallet.id === target.id) {
+        await applyDelta(tx, oldWallet, zero, existing.transactionDate);
+        await applyDelta(tx, target, undo.plus(next), targetDate);
       } else {
-        if (!targetWallet.balance.gte(targetAmount)) {
-          throw new BusinessException(
-            ErrorCode.INSUFFICIENT_BALANCE,
-            'Số dư ví không đủ để áp dụng giao dịch chi tiêu mới',
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-        finalTargetBalance = targetWallet.balance.minus(targetAmount);
+        await applyDelta(tx, oldWallet, undo, existing.transactionDate);
+        await applyDelta(tx, target, next, targetDate);
       }
 
-      await tx.wallet.update({
-        where: { id: targetWallet.id },
-        data: { balance: finalTargetBalance },
-      });
-
-      return tx.transaction.update({
+      const entry = await tx.transaction.update({
         where: { id: existing.id },
         data: {
           walletId: targetWalletId,
+          isCardRefund: refund,
           categoryId: targetCategoryId,
           type: targetType,
           amount: targetAmount,
@@ -285,16 +240,23 @@ export class TransactionsService {
           category: true,
         },
       });
+      for (const wallet of wallets.values())
+        if (wallet.type === 'CREDIT_CARD')
+          await rebuildStatementAllocations(tx, wallet.id);
+      return entry;
     });
 
     await this.invalidateAnalyticsCache(userId);
 
     if (updated.type === TransactionType.EXPENSE) {
-      const budgetAlert = await this.budgetsService.checkBudgetAlert(
-        userId,
-        updated.categoryId,
-        updated.transactionDate,
-      );
+      const budgetAlert = await this.budgetsService
+        .checkBudgetAlert(userId, updated.categoryId, updated.transactionDate)
+        .catch((error) => {
+          this.logger.warn(
+            'Không thể tải cảnh báo sau ghi sổ: ' + String(error),
+          );
+          return null;
+        });
       if (budgetAlert) {
         return { ...updated, budgetAlert };
       }
@@ -305,6 +267,7 @@ export class TransactionsService {
 
   async remove(userId: number, id: number) {
     const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM transactions WHERE id=${id} AND user_id=${userId} FOR UPDATE`;
       const existing = await tx.transaction.findFirst({
         where: {
           id,
@@ -321,45 +284,23 @@ export class TransactionsService {
         );
       }
 
-      const wallet = await tx.wallet.findFirst({
-        where: {
-          id: existing.walletId,
-          userId,
-        },
-      });
-
-      if (!wallet) {
-        throw new BusinessException(
-          ErrorCode.WALLET_NOT_FOUND,
-          `Không tìm thấy ví với id ${existing.walletId}`,
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      const revertedBalance =
-        existing.type === TransactionType.INCOME
-          ? wallet.balance.minus(existing.amount)
-          : wallet.balance.plus(existing.amount);
-
-      if (revertedBalance.lt(new Prisma.Decimal(0))) {
-        throw new BusinessException(
-          ErrorCode.INSUFFICIENT_BALANCE,
-          'Số dư ví không đủ để hoàn tác giao dịch thu nhập này',
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-
-      await tx.wallet.update({
-        where: { id: wallet.id },
-        data: { balance: revertedBalance },
-      });
-
+      const wallet = (await lockWallets(tx, userId, [existing.walletId])).get(
+        existing.walletId,
+      )!;
+      await applyDelta(
+        tx,
+        wallet,
+        existing.type === 'INCOME' ? existing.amount.neg() : existing.amount,
+        existing.transactionDate,
+      );
       const deletedAt = new Date();
       await tx.transaction.update({
         where: { id: existing.id },
         data: { deletedAt },
       });
 
+      if (wallet.type === 'CREDIT_CARD')
+        await rebuildStatementAllocations(tx, wallet.id);
       return { id: existing.id, deletedAt };
     });
 

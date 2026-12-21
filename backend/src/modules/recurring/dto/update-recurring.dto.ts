@@ -1,5 +1,7 @@
+import { Max } from 'class-validator';
+import { ValidateIf } from 'class-validator';
 import { RecurringFrequency, TransactionType } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 import {
   IsDateString,
   IsEnum,
@@ -13,24 +15,32 @@ import {
 } from 'class-validator';
 
 export class UpdateRecurringDto {
-  @IsOptional()
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsInt()
   @Min(1)
+  @Max(2147483647)
   walletId?: number;
 
-  @IsOptional()
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsInt()
   @Min(1)
+  @Max(2147483647)
   categoryId?: number;
 
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsEnum(TransactionType)
   type?: TransactionType;
 
-  @IsOptional()
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsNumber({ maxDecimalPlaces: 2 })
   @IsPositive()
   amount?: number;
@@ -38,21 +48,21 @@ export class UpdateRecurringDto {
   @IsOptional()
   @IsString()
   @MaxLength(500)
-  note?: string;
+  note?: string | null;
 
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsEnum(RecurringFrequency)
   frequency?: RecurringFrequency;
 
-  @IsOptional()
-  @IsDateString()
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsDateString({ strict: true, strictSeparator: true })
   startDate?: string;
 
   @IsOptional()
-  @IsDateString()
+  @IsDateString({ strict: true, strictSeparator: true })
   endDate?: string | null;
 
-  @IsOptional()
-  @IsDateString()
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsDateString({ strict: true, strictSeparator: true })
   nextRunDate?: string;
 }

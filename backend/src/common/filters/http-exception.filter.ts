@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import type { Response } from 'express';
 import { BusinessException } from '../exceptions/business.exception.js';
 import { ErrorCode } from '../exceptions/error-codes.enum.js';
@@ -54,6 +55,26 @@ export class HttpExceptionFilter implements ExceptionFilter {
           message = exception.message;
         }
       }
+    } else if (
+      exception instanceof Prisma.PrismaClientKnownRequestError &&
+      ['P2020', 'P2023', 'P2000', 'P2002', 'P2025'].includes(exception.code)
+    ) {
+      httpStatus =
+        exception.code === 'P2002'
+          ? 409
+          : exception.code === 'P2025'
+            ? 404
+            : 400;
+      code =
+        httpStatus === 404
+          ? ErrorCode.RESOURCE_NOT_FOUND
+          : ErrorCode.VALIDATION_ERROR;
+      message =
+        httpStatus === 409
+          ? 'Dữ liệu bị trùng'
+          : httpStatus === 404
+            ? 'Không tìm thấy dữ liệu'
+            : 'Giá trị dữ liệu không hợp lệ';
     } else {
       this.logger.error(
         'Unhandled exception',

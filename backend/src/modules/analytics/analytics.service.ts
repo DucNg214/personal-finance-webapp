@@ -1,250 +1,245 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Prisma, TransactionType } from '@prisma/client';
-import { createHash } from 'node:crypto';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { dateRange, roundCurrency, vnDay, zero } from '../../common/finance.js';
 import { RedisService } from '../../redis/redis.service.js';
+import { FxService } from '../finance/fx.service.js';
 import {
   ByCategoryQueryDto,
   CashflowQueryDto,
   SummaryQueryDto,
 } from './dto/analytics-query.dto.js';
 
-const ANALYTICS_CACHE_TTL_SECONDS = 60;
+interface ReportEntry {
+  day: string;
+  type: TransactionType;
+  amount: Prisma.Decimal;
+  categoryId: number;
+  categoryName: string;
+  color: string | null;
+  icon: string | null;
+  refund: boolean;
+}
+
+function summarize(rows: ReportEntry[]) {
+  let income = zero,
+    grossExpense = zero,
+    refund = zero;
+  for (const row of rows) {
+    if (row.refund) refund = refund.plus(row.amount);
+    else if (row.type === 'INCOME') income = income.plus(row.amount);
+    else grossExpense = grossExpense.plus(row.amount);
+  }
+  const expense = grossExpense.minus(refund);
+  return { income, expense, grossExpense, refund, net: income.minus(expense) };
+}
 
 @Injectable()
 export class AnalyticsService {
+  private readonly logger = new Logger(AnalyticsService.name);
   constructor(
     private readonly prisma: PrismaService,
-    private readonly redisService: RedisService,
+    private readonly fx: FxService,
+    private readonly redis: RedisService,
   ) {}
 
+  private async cached<T>(
+    userId: number,
+    report: string,
+    query: SummaryQueryDto,
+    load: () => Promise<T>,
+  ) {
+    const key =
+      'cache:analytics:' +
+      userId +
+      ':v3:' +
+      report +
+      ':' +
+      vnDay(new Date()) +
+      ':' +
+      JSON.stringify(query);
+    try {
+      const hit = await this.redis.get(key);
+      if (hit) return JSON.parse(hit) as T;
+    } catch (error) {
+      this.logger.warn(String(error));
+    }
+    const result = await load();
+    try {
+      await this.redis.set(key, JSON.stringify(result), 60);
+    } catch (error) {
+      this.logger.warn(String(error));
+    }
+    return result;
+  }
+
+  private async entries(userId: number, query: SummaryQueryDto) {
+    const currency =
+      query.currency ??
+      (
+        await this.prisma.user.findUniqueOrThrow({
+          where: { id: userId },
+          select: { currency: true },
+        })
+      ).currency;
+    const range = dateRange(query.fromDate, query.toDate);
+    const [transactions, fees] = await Promise.all([
+      this.prisma.transaction.findMany({
+        where: { userId, deletedAt: null, transactionDate: range },
+        include: { wallet: { select: { currency: true } }, category: true },
+      }),
+      this.prisma.transfer.findMany({
+        where: { userId, transferDate: range, fee: { gt: 0 } },
+        include: { fromWallet: { select: { currency: true } } },
+      }),
+    ]);
+    const convert = this.fx.converter(currency);
+    const rows: ReportEntry[] = await Promise.all(
+      transactions.map(async (r) => {
+        const day = vnDay(r.transactionDate);
+        return {
+          day,
+          type: r.isCardRefund ? 'EXPENSE' : r.type,
+          refund: r.isCardRefund,
+          amount: await convert(r.amount, r.wallet.currency, day),
+          categoryId: r.categoryId,
+          categoryName: r.category.name,
+          color: r.category.color,
+          icon: r.category.icon,
+        };
+      }),
+    );
+    for (const fee of fees) {
+      const day = vnDay(fee.transferDate);
+      rows.push({
+        day,
+        type: 'EXPENSE',
+        refund: false,
+        amount: await convert(fee.fee, fee.fromWallet.currency, day),
+        categoryId: 0,
+        categoryName: 'Phí chuyển tiền',
+        color: null,
+        icon: null,
+      });
+    }
+    return { rows, currency };
+  }
+
   async getSummary(userId: number, query: SummaryQueryDto) {
-    return this.getOrSetCache(userId, 'summary', query, async () => {
-      const dateFilter = this.buildDateRangeFilter(query.fromDate, query.toDate);
-
-      const [groupedTx, walletAggregate] = await Promise.all([
-        this.prisma.transaction.groupBy({
-          by: ['type'],
-          where: {
-            userId,
-            deletedAt: null,
-            ...(dateFilter ? { transactionDate: dateFilter } : {}),
-          },
-          _sum: { amount: true },
-        }),
-        this.prisma.wallet.aggregate({
-          where: {
-            userId,
-            deletedAt: null,
-            isArchived: false,
-          },
-          _sum: { balance: true },
-        }),
-      ]);
-
-      let totalIncome = new Prisma.Decimal(0);
-      let totalExpense = new Prisma.Decimal(0);
-
-      for (const row of groupedTx) {
-        const sum = row._sum.amount ?? new Prisma.Decimal(0);
-        if (row.type === TransactionType.INCOME) {
-          totalIncome = sum;
-        } else if (row.type === TransactionType.EXPENSE) {
-          totalExpense = sum;
-        }
-      }
-
-      const netBalance = totalIncome.minus(totalExpense);
-      const totalWalletBalance =
-        walletAggregate._sum.balance ?? new Prisma.Decimal(0);
-
+    return this.cached(userId, 'summary', query, async () => {
+      const { rows, currency } = await this.entries(userId, query);
+      const wallets = await this.prisma.wallet.findMany({
+        where: { userId, deletedAt: null },
+      });
+      const valuationDate = vnDay(new Date());
+      const units = [
+        ...new Set(
+          wallets.filter((w) => !w.balance.isZero()).map((w) => w.currency),
+        ),
+      ];
+      const rates = await Promise.all(
+        units.map(async (c) => ({
+          from: c,
+          ...(await this.fx.quote(c, currency, valuationDate)),
+        })),
+      );
+      const balances = wallets.map((w) =>
+        roundCurrency(
+          w.balance.mul(rates.find((r) => r.from === w.currency)?.rate ?? 1),
+          currency,
+        ),
+      );
+      const total = summarize(rows);
       return {
-        totalIncome: totalIncome.toString(),
-        totalExpense: totalExpense.toString(),
-        netBalance: netBalance.toString(),
-        totalWalletBalance: totalWalletBalance.toString(),
+        currency,
+        valuationDate,
+        valuationRates: rates,
+        totalIncome: total.income,
+        totalExpense: total.expense,
+        totalGrossExpense: total.grossExpense,
+        totalRefund: total.refund,
+        netBalance: total.net,
+        totalWalletBalance: balances.reduce((s, v) => s.plus(v), zero),
       };
     });
   }
 
   async getByCategory(userId: number, query: ByCategoryQueryDto) {
-    return this.getOrSetCache(userId, 'by-category', query, async () => {
-      const type = query.type ?? TransactionType.EXPENSE;
-      const dateFilter = this.buildDateRangeFilter(query.fromDate, query.toDate);
-
-      const grouped = await this.prisma.transaction.groupBy({
-        by: ['categoryId'],
-        where: {
-          userId,
-          deletedAt: null,
-          type,
-          ...(dateFilter ? { transactionDate: dateFilter } : {}),
-        },
-        _sum: { amount: true },
-        _count: { id: true },
-      });
-
-      if (grouped.length === 0) {
-        return {
-          type,
-          totalAmount: '0',
-          items: [],
+    return this.cached(userId, 'category', query, async () => {
+      const { rows, currency } = await this.entries(userId, query);
+      const type = query.type ?? 'EXPENSE';
+      const grouped = new Map<
+        number,
+        {
+          categoryId: number;
+          categoryName: string;
+          color: string | null;
+          icon: string | null;
+          grossAmount: Prisma.Decimal;
+          refundAmount: Prisma.Decimal;
+          transactionCount: number;
+        }
+      >();
+      for (const r of rows.filter((r) => r.type === type)) {
+        const item = grouped.get(r.categoryId) ?? {
+          categoryId: r.categoryId,
+          categoryName: r.categoryName,
+          color: r.color,
+          icon: r.icon,
+          grossAmount: zero,
+          refundAmount: zero,
+          transactionCount: 0,
         };
+        if (r.refund) item.refundAmount = item.refundAmount.plus(r.amount);
+        else item.grossAmount = item.grossAmount.plus(r.amount);
+        item.transactionCount++;
+        grouped.set(r.categoryId, item);
       }
-
-      const categoryIds = grouped.map((g) => g.categoryId);
-      const categories = await this.prisma.category.findMany({
-        where: { id: { in: categoryIds } },
-        select: { id: true, name: true, icon: true, color: true },
-      });
-      const categoryMap = new Map(categories.map((c) => [c.id, c]));
-
-      let totalAmount = new Prisma.Decimal(0);
-      for (const g of grouped) {
-        totalAmount = totalAmount.plus(g._sum.amount ?? new Prisma.Decimal(0));
-      }
-
-      const items = grouped
-        .map((g) => {
-          const amountDecimal = g._sum.amount ?? new Prisma.Decimal(0);
-          const percentageDecimal = totalAmount.gt(new Prisma.Decimal(0))
-            ? amountDecimal.div(totalAmount).mul(100).toDecimalPlaces(2)
-            : new Prisma.Decimal(0);
-          const cat = categoryMap.get(g.categoryId);
-
-          return {
-            categoryId: g.categoryId,
-            categoryName: cat?.name ?? 'Không xác định',
-            icon: cat?.icon ?? null,
-            color: cat?.color ?? null,
-            amount: amountDecimal.toString(),
-            percentage: Number(percentageDecimal.toString()),
-            transactionCount: g._count.id,
-          };
-        })
-        .sort((a, b) =>
-          new Prisma.Decimal(b.amount).comparedTo(new Prisma.Decimal(a.amount)),
-        );
-
+      const groups = [...grouped.values()];
+      const grossTotal = groups.reduce((n, r) => n.plus(r.grossAmount), zero);
+      const refundTotal = groups.reduce((n, r) => n.plus(r.refundAmount), zero);
+      const items = groups
+        .sort((a, b) => b.grossAmount.cmp(a.grossAmount))
+        .map((r) => ({
+          ...r,
+          amount: r.grossAmount.minus(r.refundAmount),
+          percentage: grossTotal.gt(0)
+            ? r.grossAmount
+                .div(grossTotal)
+                .mul(100)
+                .toDecimalPlaces(2)
+                .toNumber()
+            : 0,
+        }));
       return {
+        currency,
         type,
-        totalAmount: totalAmount.toString(),
+        totalAmount: grossTotal.minus(refundTotal),
+        grossTotal,
+        refundTotal,
         items,
       };
     });
   }
 
   async getCashflow(userId: number, query: CashflowQueryDto) {
-    return this.getOrSetCache(userId, 'cashflow', query, async () => {
+    return this.cached(userId, 'cashflow', query, async () => {
+      const { rows, currency } = await this.entries(userId, query);
       const groupBy = query.groupBy ?? 'day';
-      const dateFilter = this.buildDateRangeFilter(query.fromDate, query.toDate);
-
-      const transactions = await this.prisma.transaction.findMany({
-        where: {
-          userId,
-          deletedAt: null,
-          ...(dateFilter ? { transactionDate: dateFilter } : {}),
-        },
-        select: {
-          type: true,
-          amount: true,
-          transactionDate: true,
-        },
-        orderBy: { transactionDate: 'asc' },
-      });
-
-      const buckets = new Map<
-        string,
-        { income: Prisma.Decimal; expense: Prisma.Decimal }
-      >();
-
-      for (const tx of transactions) {
-        const vnDate = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Asia/Ho_Chi_Minh',
-        }).format(tx.transactionDate); // YYYY-MM-DD
-
-        const periodKey = groupBy === 'month' ? vnDate.slice(0, 7) : vnDate;
-
-        const bucket = buckets.get(periodKey) ?? {
-          income: new Prisma.Decimal(0),
-          expense: new Prisma.Decimal(0),
-        };
-
-        if (tx.type === TransactionType.INCOME) {
-          bucket.income = bucket.income.plus(tx.amount);
-        } else {
-          bucket.expense = bucket.expense.plus(tx.amount);
-        }
-
-        buckets.set(periodKey, bucket);
+      const buckets = new Map<string, ReportEntry[]>();
+      for (const r of rows) {
+        const key = groupBy === 'month' ? r.day.slice(0, 7) : r.day;
+        const bucket = buckets.get(key) ?? [];
+        bucket.push(r);
+        buckets.set(key, bucket);
       }
-
-      const items = Array.from(buckets.entries())
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([period, totals]) => ({
-          period,
-          income: totals.income.toString(),
-          expense: totals.expense.toString(),
-          net: totals.income.minus(totals.expense).toString(),
-        }));
-
       return {
+        currency,
         groupBy,
-        items,
+        items: [...buckets.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([period, entries]) => ({ period, ...summarize(entries) })),
       };
     });
-  }
-
-  private buildDateRangeFilter(
-    fromDate?: string,
-    toDate?: string,
-  ): Prisma.DateTimeFilter | undefined {
-    if (!fromDate && !toDate) {
-      return undefined;
-    }
-
-    const filter: Prisma.DateTimeFilter = {};
-    if (fromDate) {
-      filter.gte = /^\d{4}-\d{2}-\d{2}$/.test(fromDate)
-        ? new Date(`${fromDate}T00:00:00.000+07:00`)
-        : new Date(fromDate);
-    }
-    if (toDate) {
-      filter.lte = /^\d{4}-\d{2}-\d{2}$/.test(toDate)
-        ? new Date(`${toDate}T23:59:59.999+07:00`)
-        : new Date(toDate);
-    }
-    return filter;
-  }
-
-  private async getOrSetCache<T>(
-    userId: number,
-    endpoint: string,
-    query: object,
-    loader: () => Promise<T>,
-  ): Promise<T> {
-    const normalized = JSON.stringify(
-      Object.entries(query as Record<string, unknown>)
-        .filter(([, v]) => v !== undefined && v !== null && v !== '')
-        .sort(([a], [b]) => a.localeCompare(b)),
-    );
-    const queryHash = createHash('sha256')
-      .update(normalized)
-      .digest('hex')
-      .slice(0, 16);
-    const cacheKey = `cache:analytics:${userId}:${endpoint}:${queryHash}`;
-
-    const cached = await this.redisService.get(cacheKey);
-    if (cached) {
-      return JSON.parse(cached) as T;
-    }
-
-    const data = await loader();
-    await this.redisService.set(
-      cacheKey,
-      JSON.stringify(data),
-      ANALYTICS_CACHE_TTL_SECONDS,
-    );
-    return data;
   }
 }

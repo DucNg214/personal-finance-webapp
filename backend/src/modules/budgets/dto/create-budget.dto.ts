@@ -1,5 +1,7 @@
+import { Max } from 'class-validator';
+import { ValidateIf } from 'class-validator';
 import { BudgetPeriod } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 import {
   IsDateString,
   IsEnum,
@@ -9,26 +11,46 @@ import {
   Min,
 } from 'class-validator';
 
+import { IsIn } from 'class-validator';
 export class CreateBudgetDto {
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(['VND', 'USD', 'EUR'])
+  currency?: string;
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsInt({ message: 'categoryId phải là số nguyên dương' })
   @Min(1)
+  @Max(2147483647)
   categoryId: number;
 
-  @Type(() => Number)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsNumber(
     { maxDecimalPlaces: 2 },
-    { message: 'Hạn mức ngân sách phải là số hợp lệ (tối đa 2 chữ số thập phân)' },
+    {
+      message:
+        'Hạn mức ngân sách phải là số hợp lệ (tối đa 2 chữ số thập phân)',
+    },
   )
   @IsPositive({ message: 'Hạn mức ngân sách phải lớn hơn 0' })
   amount: number;
 
-  @IsEnum(BudgetPeriod, { message: 'Chu kỳ ngân sách phải là WEEKLY hoặc MONTHLY' })
+  @IsEnum(BudgetPeriod, {
+    message: 'Chu kỳ ngân sách phải là WEEKLY hoặc MONTHLY',
+  })
   period: BudgetPeriod;
 
-  @IsDateString({}, { message: 'startDate phải đúng định dạng ngày (YYYY-MM-DD)' })
+  @IsDateString(
+    { strict: true, strictSeparator: true },
+    { message: 'startDate phải đúng định dạng ngày (YYYY-MM-DD)' },
+  )
   startDate: string;
 
-  @IsDateString({}, { message: 'endDate phải đúng định dạng ngày (YYYY-MM-DD)' })
+  @IsDateString(
+    { strict: true, strictSeparator: true },
+    { message: 'endDate phải đúng định dạng ngày (YYYY-MM-DD)' },
+  )
   endDate: string;
 }

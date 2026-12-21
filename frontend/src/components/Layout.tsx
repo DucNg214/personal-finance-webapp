@@ -5,12 +5,13 @@ import {
   LogOut,
   Menu,
   ReceiptText,
+  Settings,
   Wallet as WalletIcon,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/authContextStore';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Tổng quan', icon: LayoutDashboard, end: true },
@@ -22,6 +23,12 @@ const NAV_ITEMS = [
     icon: CalendarClock,
     end: false,
   },
+  {
+    to: '/settings',
+    label: 'Tài khoản và danh mục',
+    icon: Settings,
+    end: false,
+  },
 ];
 
 export default function Layout() {
@@ -29,13 +36,24 @@ export default function Layout() {
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
 
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpen]);
+
   const handleLogout = async () => {
     await logout();
     navigate('/login');
   };
 
   const renderLinks = () => (
-    <nav className="flex flex-1 flex-col gap-1 px-3 py-4">
+    <nav className="flex flex-1 flex-col gap-1 px-3 py-4" aria-label="Điều hướng chính">
       {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
         <NavLink
           key={to}
@@ -43,7 +61,7 @@ export default function Layout() {
           end={end}
           onClick={() => setMobileOpen(false)}
           className={({ isActive }) =>
-            `flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors ${
+            `flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-emerald-600 ${
               isActive
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -112,6 +130,7 @@ export default function Layout() {
               </div>
               <button
                 type="button"
+                aria-label="Đóng menu điều hướng"
                 onClick={() => setMobileOpen(false)}
                 className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
               >
@@ -138,6 +157,7 @@ export default function Layout() {
         <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-slate-200 bg-white/90 px-4 backdrop-blur lg:hidden">
           <button
             type="button"
+            aria-label="Mở menu điều hướng"
             onClick={() => setMobileOpen(true)}
             className="rounded-lg p-2 text-slate-600 hover:bg-slate-100"
           >

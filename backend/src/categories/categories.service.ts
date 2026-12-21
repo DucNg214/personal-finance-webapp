@@ -75,27 +75,23 @@ export class CategoriesService {
     id: number,
     dto: UpdateCategoryDto,
   ): Promise<Category> {
-    const existing = await this.findMutableCategory(userId, id);
-
-    if (dto.parentId !== undefined && dto.parentId !== null) {
-      if (dto.parentId === id) {
-        throw new BusinessException(
-          ErrorCode.INVALID_PARENT_CATEGORY,
-          'Danh mục không thể là danh mục cha của chính nó',
-          HttpStatus.BAD_REQUEST,
-        );
+    return this.prisma.$transaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM users WHERE id=${userId} FOR UPDATE`;
+      const existing=await tx.category.findFirst({where:{userId,id,deletedAt:null}});
+      if(!existing) throw new BusinessException(ErrorCode.CATEGORY_NOT_FOUND,'Không tìm thấy danh mục cá nhân',404);
+      if(dto.parentId!=null) {
+        const all=await tx.category.findMany({where:{OR:[{userId},{userId:null}]},select:{id:true,parentId:true,deletedAt:true,type:true}});
+        const byId=new Map(all.map(c=>[c.id,c]));
+        let parent=byId.get(dto.parentId);
+        if(!parent || parent.deletedAt || parent.type!==existing.type) throw new BusinessException(ErrorCode.INVALID_PARENT_CATEGORY,'Danh mục cha không hợp lệ',400);
+        const visited=new Set([id]);
+        while(parent) {
+          if(visited.has(parent.id)) throw new BusinessException(ErrorCode.INVALID_PARENT_CATEGORY,'Không thể tạo vòng lặp danh mục',400);
+          visited.add(parent.id);
+          parent=parent.parentId==null?undefined:byId.get(parent.parentId);
+        }
       }
-      await this.validateParentCategory(userId, dto.parentId, existing.type);
-    }
-
-    return this.prisma.category.update({
-      where: { id },
-      data: {
-        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-        ...(dto.parentId !== undefined ? { parentId: dto.parentId } : {}),
-        ...(dto.icon !== undefined ? { icon: dto.icon } : {}),
-        ...(dto.color !== undefined ? { color: dto.color } : {}),
-      },
+      return tx.category.update({where:{id},data:{parentId:dto.parentId,icon:dto.icon,color:dto.color,name:dto.name?.trim()}});
     });
   }
 

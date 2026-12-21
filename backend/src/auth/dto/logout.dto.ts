@@ -1,7 +1,8 @@
-import { IsOptional, IsString } from 'class-validator';
+import { ValidateIf } from 'class-validator';
+import { IsString } from 'class-validator';
 
 export class LogoutDto {
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   refreshToken?: string;
 }

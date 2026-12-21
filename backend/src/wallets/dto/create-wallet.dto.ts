@@ -1,16 +1,30 @@
+import { ValidateIf } from 'class-validator';
 import { WalletType } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 import {
   IsEnum,
   IsNotEmpty,
   IsNumber,
-  IsOptional,
   IsString,
   MaxLength,
   Min,
 } from 'class-validator';
 
+import { IsIn, IsInt, IsPositive, Max } from 'class-validator';
+import { currencies } from '../../common/finance.js';
 export class CreateWalletDto {
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(currencies)
+  currency?: string;
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsPositive()
+  creditLimit?: number;
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(31)
+  closingDay?: number;
   @IsString()
   @IsNotEmpty({ message: 'Tên ví không được để trống' })
   @MaxLength(100)
@@ -21,8 +35,10 @@ export class CreateWalletDto {
   })
   type: WalletType;
 
-  @IsOptional()
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsNumber(
     { maxDecimalPlaces: 2 },
     { message: 'Số dư ban đầu phải là số hợp lệ (tối đa 2 chữ số thập phân)' },

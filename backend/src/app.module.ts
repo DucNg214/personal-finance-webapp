@@ -1,3 +1,4 @@
+import { FinanceModule } from './modules/finance/finance.module.js';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { EventEmitterModule } from '@nestjs/event-emitter';
@@ -31,6 +32,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     RedisModule,
     AuthModule,
     UsersModule,
+    FinanceModule,
     WalletsModule,
     CategoriesModule,
     TransactionsModule,

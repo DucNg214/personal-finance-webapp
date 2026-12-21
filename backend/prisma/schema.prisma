@@ -32,16 +32,17 @@ enum RecurringFrequency {
 }
 
 model User {
-  id           Int           @id @default(autoincrement())
-  email        String        @unique
-  passwordHash String        @map("password_hash")
-  fullName     String        @map("full_name")
-  currency     String        @default("VND")
-  createdAt    DateTime      @default(now()) @map("created_at")
-  updatedAt    DateTime      @updatedAt @map("updated_at")
+  id             Int      @id @default(autoincrement())
+  email          String   @unique
+  sessionVersion Int      @default(0) @map("session_version")
+  passwordHash   String   @map("password_hash")
+  fullName       String   @map("full_name")
+  currency       String   @default("VND")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
 
-  wallets      Wallet[]
-  categories   Category[]
+  wallets               Wallet[]
+  categories            Category[]
   transactions          Transaction[]
   transfers             Transfer[]
   budgets               Budget[]
@@ -51,19 +52,24 @@ model User {
 }
 
 model Wallet {
-  id             Int           @id @default(autoincrement())
-  userId         Int           @map("user_id")
+  id             Int             @id @default(autoincrement())
+  userId         Int             @map("user_id")
   name           String
   type           WalletType
-  initialBalance Decimal       @default(0) @db.Decimal(15, 2) @map("initial_balance")
-  balance        Decimal       @default(0) @db.Decimal(15, 2)
-  isArchived     Boolean       @default(false) @map("is_archived")
-  deletedAt      DateTime?     @map("deleted_at")
-  createdAt      DateTime      @default(now()) @map("created_at")
-  updatedAt      DateTime      @updatedAt @map("updated_at")
+  currency       String          @default("VND")
+  reviewRequired Boolean         @default(false) @map("review_required")
+  creditLimit    Decimal?        @map("credit_limit") @db.Decimal(15, 2)
+  closingDay     Int?            @map("closing_day")
+  statements     CardStatement[]
+  initialBalance Decimal         @default(0) @map("initial_balance") @db.Decimal(15, 2)
+  balance        Decimal         @default(0) @db.Decimal(15, 2)
+  isArchived     Boolean         @default(false) @map("is_archived")
+  deletedAt      DateTime?       @map("deleted_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
 
-  user           User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  transactions   Transaction[]
+  user                  User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transactions          Transaction[]
   transfersFrom         Transfer[]             @relation("TransferFromWallet")
   transfersTo           Transfer[]             @relation("TransferToWallet")
   recurringTransactions RecurringTransaction[]
@@ -73,20 +79,20 @@ model Wallet {
 }
 
 model Category {
-  id           Int             @id @default(autoincrement())
-  userId       Int?            @map("user_id")
-  parentId     Int?            @map("parent_id")
-  name         String
-  type         TransactionType
-  icon         String?
-  color        String?
-  deletedAt    DateTime?       @map("deleted_at")
-  createdAt    DateTime        @default(now()) @map("created_at")
-  updatedAt    DateTime        @updatedAt @map("updated_at")
+  id        Int             @id @default(autoincrement())
+  userId    Int?            @map("user_id")
+  parentId  Int?            @map("parent_id")
+  name      String
+  type      TransactionType
+  icon      String?
+  color     String?
+  deletedAt DateTime?       @map("deleted_at")
+  createdAt DateTime        @default(now()) @map("created_at")
+  updatedAt DateTime        @updatedAt @map("updated_at")
 
-  user         User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
-  parent       Category?       @relation("CategoryHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
-  children     Category[]      @relation("CategoryHierarchy")
+  user                  User?                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parent                Category?              @relation("CategoryHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children              Category[]             @relation("CategoryHierarchy")
   transactions          Transaction[]
   budgets               Budget[]
   recurringTransactions RecurringTransaction[]
@@ -103,17 +109,20 @@ model Transaction {
   type            TransactionType
   amount          Decimal         @db.Decimal(15, 2)
   note            String?
-  transactionDate DateTime              @map("transaction_date")
-  recurringId     Int?                  @map("recurring_id")
-  createdAt       DateTime              @default(now()) @map("created_at")
-  updatedAt       DateTime              @updatedAt @map("updated_at")
-  deletedAt       DateTime?             @map("deleted_at")
+  transactionDate DateTime        @map("transaction_date")
+  isCardRefund    Boolean         @default(false) @map("is_card_refund")
+  importId        String?         @map("import_id")
+  recurringId     Int?            @map("recurring_id")
+  createdAt       DateTime        @default(now()) @map("created_at")
+  updatedAt       DateTime        @updatedAt @map("updated_at")
+  deletedAt       DateTime?       @map("deleted_at")
 
-  user            User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
-  wallet          Wallet                @relation(fields: [walletId], references: [id], onDelete: Restrict)
-  category        Category              @relation(fields: [categoryId], references: [id], onDelete: Restrict)
-  recurring       RecurringTransaction? @relation(fields: [recurringId], references: [id], onDelete: SetNull)
+  user      User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wallet    Wallet                @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  category  Category              @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  recurring RecurringTransaction? @relation(fields: [recurringId], references: [id], onDelete: SetNull)
 
+  @@unique([userId, importId])
   @@index([userId, transactionDate])
   @@index([userId, categoryId])
   @@index([userId, walletId])
@@ -121,20 +130,28 @@ model Transaction {
 }
 
 model Transfer {
-  id           Int      @id @default(autoincrement())
-  userId       Int      @map("user_id")
-  fromWalletId Int      @map("from_wallet_id")
-  toWalletId   Int      @map("to_wallet_id")
-  amount       Decimal  @db.Decimal(15, 2)
-  fee          Decimal  @default(0) @db.Decimal(15, 2)
-  note         String?
-  transferDate DateTime @map("transfer_date")
-  createdAt    DateTime @default(now()) @map("created_at")
+  id             Int       @id @default(autoincrement())
+  userId         Int       @map("user_id")
+  fromWalletId   Int       @map("from_wallet_id")
+  toWalletId     Int       @map("to_wallet_id")
+  amount         Decimal   @db.Decimal(15, 2)
+  fee            Decimal   @default(0) @db.Decimal(15, 2)
+  note           String?
+  receivedAmount Decimal?  @map("received_amount") @db.Decimal(15, 2)
+  exchangeRate   Decimal?  @map("exchange_rate") @db.Decimal(24, 12)
+  rateDate       DateTime? @map("rate_date") @db.Date
+  rateSource     String?   @map("rate_source")
+  idempotencyKey String?   @map("idempotency_key")
+  requestBody    String?   @map("request_body")
+  resultSnapshot Json?     @map("result_snapshot")
+  transferDate   DateTime  @map("transfer_date")
+  createdAt      DateTime  @default(now()) @map("created_at")
 
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  fromWallet   Wallet   @relation("TransferFromWallet", fields: [fromWalletId], references: [id], onDelete: Restrict)
-  toWallet     Wallet   @relation("TransferToWallet", fields: [toWalletId], references: [id], onDelete: Restrict)
+  user       User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fromWallet Wallet @relation("TransferFromWallet", fields: [fromWalletId], references: [id], onDelete: Restrict)
+  toWallet   Wallet @relation("TransferToWallet", fields: [toWalletId], references: [id], onDelete: Restrict)
 
+  @@unique([userId, idempotencyKey])
   @@index([userId, transferDate])
   @@map("transfers")
 }
@@ -144,14 +161,15 @@ model Budget {
   userId     Int          @map("user_id")
   categoryId Int          @map("category_id")
   amount     Decimal      @db.Decimal(15, 2)
+  currency   String       @default("VND")
   period     BudgetPeriod
-  startDate  DateTime     @db.Date @map("start_date")
-  endDate    DateTime     @db.Date @map("end_date")
+  startDate  DateTime     @map("start_date") @db.Date
+  endDate    DateTime     @map("end_date") @db.Date
   createdAt  DateTime     @default(now()) @map("created_at")
   updatedAt  DateTime     @updatedAt @map("updated_at")
 
-  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  category   Category     @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
 
   @@unique([userId, categoryId, startDate, endDate])
   @@index([userId, startDate, endDate])
@@ -167,19 +185,58 @@ model RecurringTransaction {
   amount      Decimal            @db.Decimal(15, 2)
   note        String?
   frequency   RecurringFrequency
-  startDate   DateTime           @db.Date @map("start_date")
-  endDate     DateTime?          @db.Date @map("end_date")
-  nextRunDate DateTime           @db.Date @map("next_run_date")
+  startDate   DateTime           @map("start_date") @db.Date
+  endDate     DateTime?          @map("end_date") @db.Date
+  nextRunDate DateTime           @map("next_run_date") @db.Date
   isActive    Boolean            @default(true) @map("is_active")
   createdAt   DateTime           @default(now()) @map("created_at")
   updatedAt   DateTime           @updatedAt @map("updated_at")
 
-  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  wallet       Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
-  category     Category          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wallet       Wallet         @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  category     Category       @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   transactions Transaction[]
+  runs         RecurringRun[]
 
   @@index([isActive, nextRunDate])
   @@index([userId])
   @@map("recurring_transactions")
+}
+
+model RecurringRun {
+  id            Int                  @id @default(autoincrement())
+  recurringId   Int                  @map("recurring_id")
+  dueDate       DateTime             @map("due_date") @db.Date
+  transactionId Int?                 @map("transaction_id")
+  error         String?
+  updatedAt     DateTime             @updatedAt @map("updated_at")
+  recurring     RecurringTransaction @relation(fields: [recurringId], references: [id], onDelete: Cascade)
+
+  @@unique([recurringId, dueDate])
+  @@map("recurring_runs")
+}
+
+model FxRate {
+  date     DateTime @db.Date
+  currency String
+  perUsd   Decimal  @map("per_usd") @db.Decimal(24, 12)
+  source   String
+
+  @@id([currency, date])
+  @@map("fx_rates")
+}
+
+model CardStatement {
+  id        Int      @id @default(autoincrement())
+  walletId  Int      @map("wallet_id")
+  closeDate DateTime @map("close_date") @db.Date
+  dueDate   DateTime @map("due_date") @db.Date
+  amount    Decimal  @db.Decimal(15, 2)
+  minimum   Decimal  @db.Decimal(15, 2)
+  refundApplied Decimal @default(0) @map("refund_applied") @db.Decimal(15, 2)
+  paid      Decimal  @default(0) @db.Decimal(15, 2)
+  wallet    Wallet   @relation(fields: [walletId], references: [id])
+
+  @@unique([walletId, closeDate])
+  @@map("card_statements")
 }

@@ -1,13 +1,53 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { Prisma, TransactionType } from '@prisma/client';
 import ExcelJS from 'exceljs';
+import { parseString, writeToBuffer } from 'fast-csv';
 import { BusinessException } from '../../common/exceptions/business.exception.js';
 import { ErrorCode } from '../../common/exceptions/error-codes.enum.js';
+import {
+  applyDelta,
+  checkPrecision,
+  dateRange,
+  financialDate,
+  invalid,
+  lockWallets,
+} from '../../common/finance.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { RedisService } from '../../redis/redis.service.js';
 import { ExportTransactionDto } from './dto/export-transaction.dto.js';
 
-interface ParsedCsvRow {
+type CsvContent = Pick<
+  ParsedCsvRow,
+  'transactionDate' | 'type' | 'amount' | 'walletId' | 'categoryId' | 'note'
+>;
+function sameContent(a: CsvContent, b: CsvContent) {
+  return (
+    +a.transactionDate === +b.transactionDate &&
+    a.type === b.type &&
+    a.amount.eq(b.amount) &&
+    a.walletId === b.walletId &&
+    a.categoryId === b.categoryId &&
+    (a.note?.trim() || null) === (b.note?.trim() || null)
+  );
+}
+function csvText(value: string) {
+  return /^(?:[=+@\-\s]|text:)/u.test(value) ? `text:${value}` : value;
+}
+
+const EXPORT_COLUMNS = [
+  'transactionDate',
+  'type',
+  'amount',
+  'walletId',
+  'categoryId',
+  'note',
+  'importId',
+];
+
+const PG_INT4_MAX = 2147483647;
+
+export interface ParsedCsvRow {
+  importId: string | null;
   lineNumber: number;
   transactionDate: Date;
   type: TransactionType;
@@ -17,6 +57,21 @@ interface ParsedCsvRow {
   note: string | null;
 }
 
+export interface CsvPreviewRow {
+  lineNumber: number;
+  transactionDate: string;
+  type: TransactionType;
+  amount: string;
+  walletId: number;
+  walletName: string;
+  categoryId: number;
+  categoryName: string;
+  note: string | null;
+  importId: string | null;
+  status: 'NEW' | 'SKIPPED';
+}
+
+import { rebuildStatementAllocations } from '../finance/card-statement.service.js';
 @Injectable()
 export class ImportExportService {
   constructor(
@@ -37,35 +92,62 @@ export class ImportExportService {
       ...(query.categoryId !== undefined
         ? { categoryId: query.categoryId }
         : {}),
+      ...(query.type !== undefined ? { type: query.type } : {}),
     };
 
     if (query.fromDate || query.toDate) {
-      where.transactionDate = {
-        ...(query.fromDate
-          ? {
-              gte: /^\d{4}-\d{2}-\d{2}$/.test(query.fromDate)
-                ? new Date(`${query.fromDate}T00:00:00.000+07:00`)
-                : new Date(query.fromDate),
-            }
+      where.transactionDate = dateRange(query.fromDate, query.toDate);
+    }
+
+    if (query.minAmount !== undefined || query.maxAmount !== undefined) {
+      where.amount = {
+        ...(query.minAmount !== undefined
+          ? { gte: new Prisma.Decimal(query.minAmount.toString()) }
           : {}),
-        ...(query.toDate
-          ? {
-              lte: /^\d{4}-\d{2}-\d{2}$/.test(query.toDate)
-                ? new Date(`${query.toDate}T23:59:59.999+07:00`)
-                : new Date(query.toDate),
-            }
+        ...(query.maxAmount !== undefined
+          ? { lte: new Prisma.Decimal(query.maxAmount.toString()) }
           : {}),
+      };
+    }
+
+    if (query.keyword && query.keyword.trim().length > 0) {
+      where.note = {
+        contains: query.keyword.trim(),
+        mode: 'insensitive',
       };
     }
 
     const transactions = await this.prisma.transaction.findMany({
       where,
       include: {
-        wallet: { select: { name: true } },
+        wallet: { select: { name: true, currency: true } },
         category: { select: { name: true } },
       },
       orderBy: [{ transactionDate: 'desc' }, { id: 'desc' }],
     });
+
+    if (format === 'csv') {
+      const rows = transactions
+        .slice()
+        .reverse()
+        .map((t) => [
+          t.transactionDate.toISOString(),
+          t.type,
+          t.amount.toString(),
+          t.walletId,
+          t.categoryId,
+          csvText(t.note ?? ''),
+          csvText(t.importId ?? `fintrack-${t.id}`),
+        ]);
+      return {
+        buffer: await writeToBuffer([EXPORT_COLUMNS, ...rows], {
+          writeBOM: true,
+          quoteColumns: true,
+        }),
+        contentType: 'text/csv; charset=utf-8',
+        fileName: 'transactions.csv',
+      };
+    }
 
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'Personal Finance Webapp';
@@ -77,6 +159,7 @@ export class ImportExportService {
       { header: 'Loại', key: 'type', width: 12 },
       { header: 'Danh mục', key: 'category', width: 24 },
       { header: 'Ví', key: 'wallet', width: 22 },
+      { header: 'Loại tiền', key: 'currency', width: 12 },
       { header: 'Số tiền', key: 'amount', width: 18 },
       { header: 'Ghi chú', key: 'note', width: 35 },
     ];
@@ -101,6 +184,7 @@ export class ImportExportService {
         type: tx.type,
         category: tx.category.name,
         wallet: tx.wallet.name,
+        currency: tx.wallet.currency,
         amount: Number(tx.amount.toFixed(2)),
         note: tx.note ?? '',
       });
@@ -111,16 +195,6 @@ export class ImportExportService {
     const dateStamp = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Ho_Chi_Minh',
     }).format(new Date());
-
-    if (format === 'csv') {
-      const csvRaw = await workbook.csv.writeBuffer();
-      const bom = Buffer.from('\uFEFF', 'utf8');
-      return {
-        buffer: Buffer.concat([bom, Buffer.from(csvRaw)]),
-        contentType: 'text/csv; charset=utf-8',
-        fileName: `transactions_${dateStamp}.csv`,
-      };
-    }
 
     const xlsxRaw = await workbook.xlsx.writeBuffer();
     return {
@@ -134,7 +208,8 @@ export class ImportExportService {
   async importTransactionsCsv(
     userId: number,
     fileBuffer: Buffer | undefined,
-  ): Promise<{ importedCount: number }> {
+    preview = false,
+  ) {
     if (!fileBuffer || fileBuffer.length === 0) {
       throw new BusinessException(
         ErrorCode.VALIDATION_ERROR,
@@ -156,10 +231,25 @@ export class ImportExportService {
       );
     }
 
-    const lines = content
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
+    const lines = await new Promise<string[][]>((resolve, reject) => {
+      const rows: string[][] = [];
+      parseString(content, { ignoreEmpty: true, maxRows: 1002 })
+        .on('data', (row: string[]) => rows.push(row))
+        .on('error', () =>
+          reject(
+            new BusinessException(
+              ErrorCode.VALIDATION_ERROR,
+              'Cấu trúc CSV không hợp lệ',
+              HttpStatus.BAD_REQUEST,
+            ),
+          ),
+        )
+        .on('end', () => resolve(rows));
+    });
+
+    if (lines.length > 1001) {
+      invalid('Mỗi file tối đa 1000 giao dịch');
+    }
 
     if (lines.length < 2) {
       throw new BusinessException(
@@ -177,10 +267,11 @@ export class ImportExportService {
       'categoryId',
       'note',
     ];
-    const actualHeader = this.parseCsvLine(lines[0]).map((h) => h.trim());
-    const headerValid = expectedHeader.every(
-      (col, idx) => actualHeader[idx] === col,
-    );
+    const actualHeader = lines[0].map((h) => h.trim());
+    const headerValid =
+      (actualHeader.length === 6 ||
+        (actualHeader.length === 7 && actualHeader[6] === 'importId')) &&
+      expectedHeader.every((col, idx) => actualHeader[idx] === col);
 
     if (!headerValid) {
       throw new BusinessException(
@@ -190,11 +281,27 @@ export class ImportExportService {
       );
     }
 
+    const [wallets, categories] = await Promise.all([
+      this.prisma.wallet.findMany({ where: { userId } }),
+      this.prisma.category.findMany({
+        where: { OR: [{ userId }, { userId: null }] },
+      }),
+    ]);
+
+    const resolveId = (
+      input: string,
+      items: { id: number; name: string }[],
+    ) => {
+      if (/^\d+$/.test(input)) return Number(input);
+      const matches = items.filter((i) => i.name === input);
+      return matches.length === 1 ? matches[0].id : 0;
+    };
+
     const parsedRows: ParsedCsvRow[] = [];
 
     for (let i = 1; i < lines.length; i++) {
       const lineNumber = i + 1;
-      const cols = this.parseCsvLine(lines[i]);
+      const cols = lines[i];
 
       if (cols.length < 5) {
         throw new BusinessException(
@@ -203,20 +310,31 @@ export class ImportExportService {
           HttpStatus.BAD_REQUEST,
         );
       }
-
-      const [rawDate, rawType, rawAmount, rawWalletId, rawCategoryId, rawNote] =
-        cols.map((c) => c.trim());
-
-      const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
-        ? new Date(`${rawDate}T00:00:00.000+07:00`)
-        : new Date(rawDate);
-
-      if (Number.isNaN(parsedDate.getTime())) {
+      if (cols.length > actualHeader.length) {
         throw new BusinessException(
           ErrorCode.VALIDATION_ERROR,
-          `Dòng ${lineNumber}: transactionDate "${rawDate}" không hợp lệ`,
+          `Dòng ${lineNumber}: số cột vượt quá tiêu đề chuẩn`,
           HttpStatus.BAD_REQUEST,
         );
+      }
+
+      const [rawDate, rawType, rawAmount, rawWalletId, rawCategoryId] =
+        cols.map((c) => c.trim());
+
+      const mapped = actualHeader[6] === 'importId';
+      const decode = (v: string) =>
+        mapped && v.startsWith('text:') ? v.slice(5) : v;
+      const rawNote = decode(cols[5] ?? '').trim();
+      const rawImportId = decode(cols[6] ?? '').trim();
+      if (rawNote.length > 500 || rawImportId.length > 160) {
+        invalid(`Dòng ${lineNumber} — ghi chú hoặc mã quá dài`);
+      }
+
+      let parsedDate: Date;
+      try {
+        parsedDate = financialDate(rawDate);
+      } catch {
+        invalid(`Dòng ${lineNumber}: ngày giao dịch không hợp lệ`);
       }
 
       if (
@@ -247,10 +365,15 @@ export class ImportExportService {
         );
       }
 
-      const walletId = Number(rawWalletId);
-      const categoryId = Number(rawCategoryId);
-
-      if (!Number.isInteger(walletId) || walletId < 1) {
+      const walletId = resolveId(
+        rawWalletId,
+        wallets.filter((w) => !w.deletedAt),
+      );
+      if (
+        !Number.isInteger(walletId) ||
+        walletId < 1 ||
+        walletId > PG_INT4_MAX
+      ) {
         throw new BusinessException(
           ErrorCode.VALIDATION_ERROR,
           `Dòng ${lineNumber}: walletId "${rawWalletId}" không hợp lệ`,
@@ -258,7 +381,21 @@ export class ImportExportService {
         );
       }
 
-      if (!Number.isInteger(categoryId) || categoryId < 1) {
+      const targetWallet = wallets.find((w) => w.id === walletId);
+      const expectedCategoryType =
+        targetWallet?.type === 'CREDIT_CARD' ? 'EXPENSE' : rawType;
+      const categoryId = resolveId(
+        rawCategoryId,
+        categories.filter(
+          (c) => c.type === expectedCategoryType && !c.deletedAt,
+        ),
+      );
+
+      if (
+        !Number.isInteger(categoryId) ||
+        categoryId < 1 ||
+        categoryId > PG_INT4_MAX
+      ) {
         throw new BusinessException(
           ErrorCode.VALIDATION_ERROR,
           `Dòng ${lineNumber}: categoryId "${rawCategoryId}" không hợp lệ`,
@@ -267,131 +404,128 @@ export class ImportExportService {
       }
 
       parsedRows.push({
+        importId: rawImportId || null,
         lineNumber,
         transactionDate: parsedDate,
         type: rawType,
         amount,
         walletId,
         categoryId,
-        note: rawNote && rawNote.length > 0 ? rawNote : null,
+        note: rawNote.length > 0 ? rawNote : null,
       });
     }
 
-    const importedCount = await this.prisma.$transaction(async (tx) => {
-      const walletIds = Array.from(new Set(parsedRows.map((r) => r.walletId)));
-      const categoryIds = Array.from(
-        new Set(parsedRows.map((r) => r.categoryId)),
-      );
-
-      const [wallets, categories] = await Promise.all([
-        tx.wallet.findMany({
-          where: { id: { in: walletIds }, userId, deletedAt: null },
-        }),
-        tx.category.findMany({
-          where: {
-            id: { in: categoryIds },
-            deletedAt: null,
-            OR: [{ userId: null }, { userId }],
-          },
-        }),
-      ]);
-
-      const balanceMap = new Map<number, Prisma.Decimal>(
-        wallets.map((w) => [w.id, w.balance]),
-      );
-      const categoryMap = new Map(categories.map((c) => [c.id, c]));
-
-      for (const row of parsedRows) {
-        const currentBalance = balanceMap.get(row.walletId);
-        if (currentBalance === undefined) {
-          throw new BusinessException(
-            ErrorCode.WALLET_NOT_FOUND,
-            `Dòng ${row.lineNumber}: không tìm thấy ví id ${row.walletId}`,
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        const category = categoryMap.get(row.categoryId);
-        if (!category) {
-          throw new BusinessException(
-            ErrorCode.CATEGORY_NOT_FOUND,
-            `Dòng ${row.lineNumber}: không tìm thấy danh mục id ${row.categoryId}`,
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        if (category.type !== row.type) {
-          throw new BusinessException(
-            ErrorCode.CATEGORY_TYPE_MISMATCH,
-            `Dòng ${row.lineNumber}: danh mục "${category.name}" không khớp loại ${row.type}`,
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        if (row.type === TransactionType.INCOME) {
-          balanceMap.set(row.walletId, currentBalance.plus(row.amount));
-        } else {
-          if (!currentBalance.gte(row.amount)) {
-            throw new BusinessException(
-              ErrorCode.INSUFFICIENT_BALANCE,
-              `Dòng ${row.lineNumber}: số dư ví id ${row.walletId} không đủ`,
-              HttpStatus.BAD_REQUEST,
-            );
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        // Serialize imports for a user so a key cannot race on two different wallets.
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+        const seen = new Map<string, ParsedCsvRow>();
+        const newRows: ParsedCsvRow[] = [];
+        const previewRows: CsvPreviewRow[] = [];
+        const addPreview = (row: ParsedCsvRow, status: 'NEW' | 'SKIPPED') => {
+          if (!preview || previewRows.length >= 20) return;
+          previewRows.push({
+            ...row,
+            transactionDate: row.transactionDate.toISOString(),
+            amount: row.amount.toString(),
+            walletName:
+              wallets.find((w) => w.id === row.walletId)?.name ??
+              '#' + row.walletId,
+            categoryName:
+              categories.find((c) => c.id === row.categoryId)?.name ??
+              '#' + row.categoryId,
+            status,
+          });
+        };
+        for (const row of parsedRows) {
+          const { importId, lineNumber } = row;
+          if (importId) {
+            const own = /^fintrack-(\d+)$/.exec(importId);
+            const ownId = own ? Number(own[1]) : 0;
+            const existing =
+              seen.get(importId) ??
+              (await tx.transaction.findUnique({
+                where: { userId_importId: { userId, importId } },
+              })) ??
+              (ownId > 0 && ownId <= PG_INT4_MAX
+                ? await tx.transaction.findFirst({
+                    where: { userId, id: ownId },
+                  })
+                : null);
+            if (existing) {
+              if (!sameContent(existing, row))
+                throw new BusinessException(
+                  ErrorCode.VALIDATION_ERROR,
+                  `Dòng ${lineNumber}: mã ${importId} có nội dung khác với giao dịch đã ghi`,
+                  409,
+                );
+              addPreview(row, 'SKIPPED');
+              continue;
+            }
+            seen.set(importId, row);
           }
-          balanceMap.set(row.walletId, currentBalance.minus(row.amount));
+          newRows.push(row);
+          addPreview(row, 'NEW');
         }
-      }
-
-      for (const [walletId, nextBalance] of balanceMap.entries()) {
-        await tx.wallet.update({
-          where: { id: walletId },
-          data: { balance: nextBalance },
-        });
-      }
-
-      await tx.transaction.createMany({
-        data: parsedRows.map((row) => ({
+        const walletsById = await lockWallets(
+          tx,
           userId,
-          walletId: row.walletId,
-          categoryId: row.categoryId,
-          type: row.type,
-          amount: row.amount,
-          note: row.note,
-          transactionDate: row.transactionDate,
-        })),
-      });
-
-      return parsedRows.length;
-    });
-
-    await this.redisService.delByPattern(`cache:analytics:${userId}:*`);
-
-    return { importedCount };
-  }
-
-  private parseCsvLine(line: string): string[] {
-    const result: string[] = [];
-    let current = '';
-    let inQuotes = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
-          current += '"';
-          i += 1;
-        } else {
-          inQuotes = !inQuotes;
+          newRows.map((r) => r.walletId),
+        );
+        for (const row of newRows) {
+          const { lineNumber, importId, ...data } = row;
+          const wallet = walletsById.get(row.walletId)!;
+          try {
+            const category = await tx.category.findFirst({
+              where: {
+                id: row.categoryId,
+                deletedAt: null,
+                type: wallet.type === 'CREDIT_CARD' ? 'EXPENSE' : row.type,
+                OR: [{ userId }, { userId: null }],
+              },
+            });
+            if (!category) invalid('Danh mục không khớp');
+            checkPrecision(row.amount, wallet.currency);
+            await applyDelta(
+              tx,
+              wallet,
+              row.type === 'INCOME' ? row.amount : row.amount.neg(),
+              row.transactionDate,
+              preview,
+            );
+            if (!preview)
+              await tx.transaction.create({
+                data: {
+                  ...data,
+                  importId,
+                  userId,
+                  isCardRefund:
+                    wallet.type === 'CREDIT_CARD' && row.type === 'INCOME',
+                },
+              });
+          } catch (error) {
+            if (error instanceof BusinessException)
+              invalid(`Dòng ${lineNumber} — ${error.message}`);
+            throw error;
+          }
         }
-      } else if (ch === ',' && !inQuotes) {
-        result.push(current);
-        current = '';
-      } else {
-        current += ch;
-      }
-    }
+        if (!preview)
+          for (const wallet of walletsById.values())
+            if (wallet.type === 'CREDIT_CARD')
+              await rebuildStatementAllocations(tx, wallet.id);
+        const count = newRows.length;
+        return {
+          importedCount: count,
+          skipped: parsedRows.length - count,
+          rows: preview ? previewRows : undefined,
+        };
+      },
+      { timeout: 30000 },
+    );
 
-    result.push(current);
+    if (!preview) {
+      await this.redisService.delByPattern(`cache:analytics:${userId}:*`);
+    }
     return result;
   }
 }
