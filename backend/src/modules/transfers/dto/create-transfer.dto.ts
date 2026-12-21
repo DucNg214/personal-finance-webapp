@@ -1,4 +1,6 @@
-import { Type } from 'class-transformer';
+import { Max, Matches } from 'class-validator';
+import { ValidateIf } from 'class-validator';
+import { Transform } from 'class-transformer';
 import {
   IsDateString,
   IsInt,
@@ -11,17 +13,38 @@ import {
 } from 'class-validator';
 
 export class CreateTransferDto {
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @Transform(({ value }) =>
+    typeof value === 'number' && Number.isFinite(value) ? String(value) : value,
+  )
+  @IsString()
+  @Matches(/^\d{1,12}(?:\.\d{1,12})?(?:e-\d+)?$/i)
+  exchangeRate?: string;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @Matches(/^\d{1,12}(?:\.\d{1,12})?$/)
+  expectedReferenceRate?: string;
+
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsInt({ message: 'fromWalletId phải là số nguyên dương' })
   @Min(1)
+  @Max(2147483647)
   fromWalletId: number;
 
-  @Type(() => Number)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsInt({ message: 'toWalletId phải là số nguyên dương' })
   @Min(1)
+  @Max(2147483647)
   toWalletId: number;
 
-  @Type(() => Number)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsNumber(
     { maxDecimalPlaces: 2 },
     { message: 'Số tiền chuyển phải là số hợp lệ (tối đa 2 chữ số thập phân)' },
@@ -29,8 +52,10 @@ export class CreateTransferDto {
   @IsPositive({ message: 'Số tiền chuyển phải lớn hơn 0' })
   amount: number;
 
-  @IsOptional()
-  @Type(() => Number)
+  @ValidateIf((_object, value) => value !== undefined)
+  @Transform(({ value }) =>
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+  )
   @IsNumber(
     { maxDecimalPlaces: 2 },
     { message: 'Phí chuyển phải là số hợp lệ (tối đa 2 chữ số thập phân)' },
@@ -41,9 +66,12 @@ export class CreateTransferDto {
   @IsOptional()
   @IsString()
   @MaxLength(500)
-  note?: string;
+  note?: string | null;
 
-  @IsOptional()
-  @IsDateString({}, { message: 'transferDate phải đúng định dạng ISO 8601' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsDateString(
+    { strict: true, strictSeparator: true },
+    { message: 'transferDate phải đúng định dạng ISO 8601' },
+  )
   transferDate?: string;
 }

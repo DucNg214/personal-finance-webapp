@@ -7,11 +7,15 @@ import {
   Plus,
   Smartphone,
   Trash2,
-  X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { transfersApi, walletsApi } from '../api/services';
-import { useToast } from '../context/ToastContext';
+import TransferModal from '../components/TransferModal';
+import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../context/authContextStore';
+import { readPendingTransfer } from '../utils/pendingTransfer';
+import WalletFormModal from '../components/WalletFormModal';
+import { useToast } from '../context/toastContextStore';
 import type { Transfer, Wallet, WalletType } from '../types';
 import {
   extractErrorMessage,
@@ -28,135 +32,76 @@ const WALLET_ICONS: Record<WalletType, typeof Banknote> = {
 };
 
 export default function WalletsPage() {
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  const pending = readPendingTransfer(user!.id);
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(1);
   const [wallets, setWallets] = useState<Wallet[]>([]);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
 
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [editingWallet, setEditingWallet] = useState<Wallet | null>(null);
-  const [walletName, setWalletName] = useState('');
-  const [walletType, setWalletType] = useState<WalletType>('CASH');
-  const [initialBalance, setInitialBalance] = useState('0');
-
   const [transferModalOpen, setTransferModalOpen] = useState(false);
-  const [fromWalletId, setFromWalletId] = useState('');
-  const [toWalletId, setToWalletId] = useState('');
-  const [transferAmount, setTransferAmount] = useState('');
-  const [transferFee, setTransferFee] = useState('0');
-  const [transferNote, setTransferNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [transferInitialTo, setTransferInitialTo] = useState<
+    string | undefined
+  >(undefined);
 
   const { showToast } = useToast();
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [wList, trRes] = await Promise.all([
-        walletsApi.list(),
-        transfersApi.list({ page: 1, limit: 10 }),
-      ]);
-      setWallets(wList);
-      setTransfers(trRes.items);
-    } catch (err) {
-      showToast('error', 'Không thể tải danh sách ví', extractErrorMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [showToast]);
+  const reloadData = useCallback(async () => {
+    setRevision((v) => v + 1);
+  }, []);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  const openCreateWallet = () => {
-    setEditingWallet(null);
-    setWalletName('');
-    setWalletType('CASH');
-    setInitialBalance('0');
-    setWalletModalOpen(true);
-  };
-
-  const openEditWallet = (wallet: Wallet) => {
-    setEditingWallet(wallet);
-    setWalletName(wallet.name);
-    setWalletType(wallet.type);
-    setInitialBalance(wallet.initialBalance);
-    setWalletModalOpen(true);
-  };
-
-  const handleSaveWallet = async (e: FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    try {
-      if (editingWallet) {
-        await walletsApi.update(editingWallet.id, {
-          name: walletName,
-          type: walletType,
-        });
-        showToast('success', 'Đã cập nhật ví');
-      } else {
-        await walletsApi.create({
-          name: walletName,
-          type: walletType,
-          initialBalance: Number(initialBalance || 0),
-        });
-        showToast('success', 'Đã tạo ví mới');
-      }
-      setWalletModalOpen(false);
-      await loadData();
-    } catch (err) {
-      showToast('error', 'Lưu ví thất bại', extractErrorMessage(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
+    let active = true;
+    Promise.all([walletsApi.list(), transfersApi.list({ page, limit: 10 })])
+      .then(([wList, trRes]) => {
+        if (!active) return;
+        setWallets(wList);
+        setTransfers(trRes.items);
+        setPages(trRes.pagination.totalPages);
+      })
+      .catch((err) => {
+        if (active) {
+          showToast(
+            'error',
+            'Không thể tải danh sách ví',
+            extractErrorMessage(err),
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showToast, page, revision]);
 
   const handleDeleteWallet = async (wallet: Wallet) => {
     if (!window.confirm(`Bạn có chắc muốn xóa ví "${wallet.name}"?`)) return;
     try {
       await walletsApi.remove(wallet.id);
       showToast('success', 'Đã xóa ví');
-      await loadData();
+      await reloadData();
     } catch (err) {
       showToast('error', 'Xóa ví thất bại', extractErrorMessage(err));
     }
   };
 
-  const openTransferModal = () => {
-    setFromWalletId(wallets[0]?.id ? String(wallets[0].id) : '');
-    setToWalletId(wallets[1]?.id ? String(wallets[1].id) : '');
-    setTransferAmount('');
-    setTransferFee('0');
-    setTransferNote('');
-    setTransferModalOpen(true);
-  };
-
-  const handleTransfer = async (e: FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
+  const handleToggleArchive = async (wallet: Wallet) => {
     try {
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && 'randomUUID' in crypto
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-
-      await transfersApi.create(
-        {
-          fromWalletId: Number(fromWalletId),
-          toWalletId: Number(toWalletId),
-          amount: Number(transferAmount),
-          fee: Number(transferFee || 0),
-          note: transferNote || undefined,
-        },
-        idempotencyKey,
+      await walletsApi.update(wallet.id, { isArchived: !wallet.isArchived });
+      showToast(
+        'success',
+        wallet.isArchived ? 'Đã khôi phục ví' : 'Đã lưu trữ ví',
       );
-      showToast('success', 'Chuyển tiền nội bộ thành công');
-      setTransferModalOpen(false);
-      await loadData();
+      await reloadData();
     } catch (err) {
-      showToast('error', 'Chuyển tiền thất bại', extractErrorMessage(err));
-    } finally {
-      setSubmitting(false);
+      showToast('error', 'Trạng thái ví', extractErrorMessage(err));
     }
   };
 
@@ -164,16 +109,21 @@ export default function WalletsPage() {
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Ví & Chuyển tiền nội bộ</h1>
+          <h1 className="text-2xl font-bold text-slate-900">
+            Ví & Chuyển tiền nội bộ
+          </h1>
           <p className="text-sm text-slate-500">
-            Quản lý các nguồn tiền và chuyển khoản an toàn với Idempotency-Key
+            Quản lý số dư, thẻ tín dụng và chuyển tiền giữa các ví
           </p>
         </div>
         <div className="flex flex-wrap gap-2.5">
           <button
             type="button"
-            disabled={wallets.length < 2}
-            onClick={openTransferModal}
+            disabled={wallets.length < 2 && !pending}
+            onClick={() => {
+              setTransferInitialTo(undefined);
+              setTransferModalOpen(true);
+            }}
             className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-2xs transition hover:bg-slate-50 disabled:opacity-50"
           >
             <ArrowLeftRight className="h-4 w-4 text-emerald-600" />
@@ -181,7 +131,10 @@ export default function WalletsPage() {
           </button>
           <button
             type="button"
-            onClick={openCreateWallet}
+            onClick={() => {
+              setEditingWallet(null);
+              setWalletModalOpen(true);
+            }}
             className="flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
@@ -190,8 +143,17 @@ export default function WalletsPage() {
         </div>
       </div>
 
-      {/* Wallet cards */}
-      {loading ? (
+      {pending && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          <button
+            className="font-semibold underline"
+            onClick={() => setTransferModalOpen(true)}
+          >
+            Có yêu cầu chuyển tiền cần xác nhận
+          </button>
+        </div>
+      )}
+      {loading && wallets.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
           Đang tải danh sách ví...
         </div>
@@ -214,22 +176,41 @@ export default function WalletsPage() {
                       <Icon className="h-5 w-5" />
                     </div>
                     <div>
-                      <h3 className="font-bold text-slate-900">{wallet.name}</h3>
-                      <span className="inline-block rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                        {WALLET_TYPE_LABELS[wallet.type]}
-                      </span>
+                      <h3 className="font-bold text-slate-900">
+                        {wallet.name}
+                      </h3>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                        <span className="inline-block rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                          {WALLET_TYPE_LABELS[wallet.type]} · {wallet.currency}
+                        </span>
+                        {wallet.reviewRequired && (
+                          <span className="inline-block rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                            Cần đối soát
+                          </span>
+                        )}
+                        {wallet.isArchived && (
+                          <span className="inline-block rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                            Đã lưu trữ
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => openEditWallet(wallet)}
+                      aria-label={`Chỉnh sửa ví ${wallet.name}`}
+                      onClick={() => {
+                        setEditingWallet(wallet);
+                        setWalletModalOpen(true);
+                      }}
                       className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                     >
                       <Pencil className="h-4 w-4" />
                     </button>
                     <button
                       type="button"
+                      aria-label={`Xóa ví ${wallet.name}`}
                       onClick={() => void handleDeleteWallet(wallet)}
                       className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                     >
@@ -241,9 +222,27 @@ export default function WalletsPage() {
                 <div className="mt-5 border-t border-slate-100 pt-3">
                   <p className="text-xs text-slate-400">Số dư hiện tại</p>
                   <p className="mt-0.5 text-2xl font-bold tabular-nums text-slate-900">
-                    {formatCurrency(wallet.balance)}
+                    {formatCurrency(wallet.balance, wallet.currency)}
                   </p>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleToggleArchive(wallet)}
+                  className="mt-2 self-start text-xs font-medium text-slate-500 hover:text-slate-800 hover:underline"
+                >
+                  {wallet.isArchived ? 'Khôi phục ví' : 'Lưu trữ ví'}
+                </button>
+
+                {wallet.type === 'CREDIT_CARD' && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/wallets/' + wallet.id + '/card')}
+                    className="mt-3 rounded-lg border border-emerald-200 p-2 text-sm font-semibold text-emerald-700"
+                  >
+                    Xem sao kê thẻ
+                  </button>
+                )}
               </div>
             );
           })}
@@ -252,11 +251,37 @@ export default function WalletsPage() {
 
       {/* Recent Transfers */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
-        <h2 className="mb-4 text-base font-bold text-slate-900">
-          Lịch sử chuyển tiền gần đây
-        </h2>
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-slate-900">
+            Lịch sử chuyển tiền
+          </h2>
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage(page - 1)}
+              className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40"
+            >
+              Trang trước
+            </button>
+            <span className="font-medium">
+              {page} / {Math.max(1, pages)}
+            </span>
+            <button
+              type="button"
+              disabled={page >= pages}
+              onClick={() => setPage(page + 1)}
+              className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40"
+            >
+              Trang sau
+            </button>
+          </div>
+        </div>
+
         {transfers.length === 0 ? (
-          <p className="text-sm text-slate-400">Chưa có giao dịch chuyển tiền nào.</p>
+          <p className="text-sm text-slate-400">
+            Chưa có giao dịch chuyển tiền nào.
+          </p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
@@ -283,10 +308,14 @@ export default function WalletsPage() {
                       {tr.toWallet.name}
                     </td>
                     <td className="py-3 pr-4 text-right font-semibold tabular-nums text-emerald-600">
-                      {formatCurrency(tr.amount)}
+                      {formatCurrency(tr.amount, tr.fromWallet.currency)} →{' '}
+                      {formatCurrency(
+                        tr.receivedAmount ?? tr.amount,
+                        tr.toWallet.currency,
+                      )}
                     </td>
                     <td className="py-3 pr-4 text-right tabular-nums text-slate-500">
-                      {formatCurrency(tr.fee)}
+                      {formatCurrency(tr.fee, tr.fromWallet.currency)}
                     </td>
                     <td className="py-3 text-slate-500">{tr.note || '—'}</td>
                   </tr>
@@ -297,199 +326,21 @@ export default function WalletsPage() {
         )}
       </div>
 
-      {/* Create/Edit Wallet Modal */}
       {walletModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                {editingWallet ? 'Chỉnh sửa ví' : 'Tạo ví mới'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setWalletModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <form onSubmit={handleSaveWallet} className="space-y-4">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Tên ví
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={walletName}
-                  onChange={(e) => setWalletName(e.target.value)}
-                  placeholder="Ví dụ: Tài khoản Techcombank"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Loại ví
-                </label>
-                <select
-                  value={walletType}
-                  onChange={(e) => setWalletType(e.target.value as WalletType)}
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                >
-                  <option value="CASH">Tiền mặt (CASH)</option>
-                  <option value="BANK">Ngân hàng (BANK)</option>
-                  <option value="E_WALLET">Ví điện tử (E_WALLET)</option>
-                  <option value="CREDIT_CARD">Thẻ tín dụng (CREDIT_CARD)</option>
-                </select>
-              </div>
-              {!editingWallet && (
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Số dư ban đầu (VND)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    required
-                    value={initialBalance}
-                    onChange={(e) => setInitialBalance(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-              )}
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setWalletModalOpen(false)}
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
-                >
-                  {submitting ? 'Đang lưu...' : 'Lưu ví'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <WalletFormModal
+          editingWallet={editingWallet}
+          onDismiss={() => setWalletModalOpen(false)}
+          onSaved={reloadData}
+        />
       )}
 
-      {/* Transfer Modal */}
       {transferModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                Chuyển tiền giữa 2 ví
-              </h3>
-              <button
-                type="button"
-                onClick={() => setTransferModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <form onSubmit={handleTransfer} className="space-y-4">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Ví nguồn
-                </label>
-                <select
-                  required
-                  value={fromWalletId}
-                  onChange={(e) => setFromWalletId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                >
-                  {wallets.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} ({formatCurrency(w.balance)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Ví đích
-                </label>
-                <select
-                  required
-                  value={toWalletId}
-                  onChange={(e) => setToWalletId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                >
-                  {wallets.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} ({formatCurrency(w.balance)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Số tiền chuyển
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    step="0.01"
-                    required
-                    value={transferAmount}
-                    onChange={(e) => setTransferAmount(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Phí giao dịch
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={transferFee}
-                    onChange={(e) => setTransferFee(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Ghi chú
-                </label>
-                <input
-                  type="text"
-                  value={transferNote}
-                  onChange={(e) => setTransferNote(e.target.value)}
-                  placeholder="Ví dụ: Nạp tiền MoMo"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setTransferModalOpen(false)}
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
-                >
-                  {submitting ? 'Đang chuyển...' : 'Xác nhận chuyển'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <TransferModal
+          wallets={wallets}
+          initialToWalletId={transferInitialTo}
+          onDismiss={() => setTransferModalOpen(false)}
+          onTransferred={reloadData}
+        />
       )}
     </div>
   );

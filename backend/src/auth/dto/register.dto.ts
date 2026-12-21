@@ -1,7 +1,8 @@
+import { ValidateIf } from 'class-validator';
+import { IsIn } from 'class-validator';
 import {
   IsEmail,
   IsNotEmpty,
-  IsOptional,
   IsString,
   MaxLength,
   MinLength,
@@ -12,7 +13,7 @@ export class RegisterDto {
   email: string;
 
   @IsString()
-  @MinLength(6, { message: 'Mật khẩu phải có ít nhất 6 ký tự' })
+  @MinLength(12, { message: 'Mật khẩu phải có ít nhất 12 ký tự' })
   @MaxLength(72)
   password: string;
 
@@ -21,8 +22,9 @@ export class RegisterDto {
   @MaxLength(100)
   fullName: string;
 
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @MaxLength(10)
+  @IsIn(['VND', 'USD', 'EUR'])
   currency?: string;
 }

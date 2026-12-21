@@ -1,0 +1,11 @@
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  backend:
+    ports: !reset []
+    environment:
+      APP_ENV: production
+      APP_ORIGINS: ${APP_ORIGINS:?set public HTTPS origin}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set access secret}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set refresh secret}

@@ -1,234 +1,229 @@
-import { Prisma, PrismaClient, TransactionType, WalletType } from '@prisma/client';
+import { PrismaClient, Prisma } from '@prisma/client';
 import bcrypt from 'bcryptjs';
-
-const prisma = new PrismaClient();
-
-interface SeedCategory {
-  id: number;
-  name: string;
-  type: TransactionType;
-  icon: string;
-  color: string;
-  children: Array<{
-    id: number;
-    name: string;
-    icon: string;
-    color: string;
-  }>;
-}
-
-const DEFAULT_CATEGORIES: SeedCategory[] = [
-  {
-    id: 1,
-    name: 'Ăn uống',
-    type: TransactionType.EXPENSE,
-    icon: 'utensils',
-    color: '#F97316',
-    children: [
-      { id: 101, name: 'Ăn sáng / Trưa / Tối', icon: 'bowl-food', color: '#FB923C' },
-      { id: 102, name: 'Cà phê & Đồ uống', icon: 'coffee', color: '#EA580C' },
-      { id: 103, name: 'Đi chợ / Siêu thị', icon: 'shopping-basket', color: '#FDBA74' },
-    ],
-  },
-  {
-    id: 2,
-    name: 'Di chuyển',
-    type: TransactionType.EXPENSE,
-    icon: 'car',
-    color: '#3B82F6',
-    children: [
-      { id: 201, name: 'Xăng xe', icon: 'fuel', color: '#60A5FA' },
-      { id: 202, name: 'Gửi xe / Cầu đường', icon: 'parking', color: '#2563EB' },
-      { id: 203, name: 'Grab / Taxi / Xe buýt', icon: 'bus', color: '#93C5FD' },
-    ],
-  },
-  {
-    id: 3,
-    name: 'Nhà cửa & Hóa đơn',
-    type: TransactionType.EXPENSE,
-    icon: 'home',
-    color: '#8B5CF6',
-    children: [
-      { id: 301, name: 'Tiền thuê nhà', icon: 'key', color: '#A78BFA' },
-      { id: 302, name: 'Điện / Nước / Internet', icon: 'zap', color: '#7C3AED' },
-      { id: 303, name: 'Sửa chữa & Đồ gia dụng', icon: 'wrench', color: '#C4B5FD' },
-    ],
-  },
-  {
-    id: 4,
-    name: 'Mua sắm & Giải trí',
-    type: TransactionType.EXPENSE,
-    icon: 'shopping-bag',
-    color: '#EC4899',
-    children: [
-      { id: 401, name: 'Quần áo & Phụ kiện', icon: 'shirt', color: '#F472B6' },
-      { id: 402, name: 'Phim ảnh / Du lịch', icon: 'film', color: '#DB2777' },
-      { id: 403, name: 'Quà tặng & Hiếu hỷ', icon: 'gift', color: '#F9A8D4' },
-    ],
-  },
-  {
-    id: 5,
-    name: 'Học tập & Sức khỏe',
-    type: TransactionType.EXPENSE,
-    icon: 'heart-pulse',
-    color: '#14B8A6',
-    children: [
-      { id: 501, name: 'Sách vở / Khóa học', icon: 'book-open', color: '#2DD4BF' },
-      { id: 502, name: 'Khám chữa bệnh / Thuốc', icon: 'stethoscope', color: '#0D9488' },
-      { id: 503, name: 'Thể thao / Gym', icon: 'dumbbell', color: '#5EEAD4' },
-    ],
-  },
-  {
-    id: 6,
-    name: 'Lương & Phụ cấp',
-    type: TransactionType.INCOME,
-    icon: 'wallet',
-    color: '#10B981',
-    children: [
-      { id: 601, name: 'Lương chính', icon: 'banknote', color: '#34D399' },
-      { id: 602, name: 'Thưởng / Phụ cấp', icon: 'award', color: '#059669' },
-      { id: 603, name: 'Làm thêm / Freelance', icon: 'laptop', color: '#6EE7B7' },
-    ],
-  },
-  {
-    id: 7,
-    name: 'Đầu tư & Lãi suất',
-    type: TransactionType.INCOME,
-    icon: 'trending-up',
-    color: '#22C55E',
-    children: [
-      { id: 701, name: 'Lãi tiết kiệm', icon: 'piggy-bank', color: '#4ADE80' },
-      { id: 702, name: 'Cổ tức / Chứng khoán', icon: 'line-chart', color: '#16A34A' },
-      { id: 703, name: 'Thu nhập khác', icon: 'plus-circle', color: '#86EFAC' },
-    ],
-  },
-];
-
-async function main() {
-  console.log('Seeding default system categories...');
-
-  for (const parent of DEFAULT_CATEGORIES) {
-    await prisma.category.upsert({
-      where: { id: parent.id },
-      update: {
-        name: parent.name,
-        type: parent.type,
-        icon: parent.icon,
-        color: parent.color,
-        userId: null,
-        parentId: null,
-        deletedAt: null,
-      },
+const db = new PrismaClient();
+try {
+  if (process.env.APP_ENV === 'production')
+    throw new Error('Demo seed chỉ dành cho môi trường demo');
+  const passwordHash = await bcrypt.hash('123456', 10);
+  await db.$transaction(async (tx) => {
+    const user = await tx.user.upsert({
+      where: { email: 'demo@haui.edu.vn' },
+      update: {},
       create: {
-        id: parent.id,
-        name: parent.name,
-        type: parent.type,
-        icon: parent.icon,
-        color: parent.color,
-        userId: null,
-        parentId: null,
+        email: 'demo@haui.edu.vn',
+        fullName: 'Người dùng Demo',
+        passwordHash,
       },
     });
-
-    for (const child of parent.children) {
-      await prisma.category.upsert({
-        where: { id: child.id },
-        update: {
-          name: child.name,
-          type: parent.type,
-          icon: child.icon,
-          color: child.color,
-          userId: null,
-          parentId: parent.id,
-          deletedAt: null,
-        },
-        create: {
-          id: child.id,
-          name: child.name,
-          type: parent.type,
-          icon: child.icon,
-          color: child.color,
-          userId: null,
-          parentId: parent.id,
+    await tx.$queryRaw`SELECT id FROM users WHERE id=${user.id} FOR UPDATE`;
+    const today = new Date();
+    const day = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+    }).format(today);
+    const date = new Date(day + 'T00:00:00Z');
+    const previous = new Date(date);
+    previous.setUTCDate(0);
+    const due = new Date(previous);
+    due.setUTCDate(due.getUTCDate() + 25);
+    const demoDate = new Date(
+      previous.toISOString().slice(0, 10) + 'T12:00:00+07:00',
+    );
+    for (const [name, currency, initial, type] of [
+      ['Ví tiền mặt', 'VND', '2000000', 'CASH'],
+      ['Ví USD', 'USD', '500', 'BANK'],
+      ['Ví EUR', 'EUR', '100', 'BANK'],
+      ['Thẻ demo', 'VND', '0', 'CREDIT_CARD'],
+    ] as const) {
+      if (await tx.wallet.findFirst({ where: { userId: user.id, name } }))
+        continue;
+      const card = type === 'CREDIT_CARD';
+      const wallet = await tx.wallet.create({
+        data: {
+          userId: user.id,
+          name,
+          type,
+          currency,
+          initialBalance: initial,
+          balance: card ? '-3000000' : initial,
+          creditLimit: card ? '15000000' : null,
+          closingDay: card ? 31 : null,
         },
       });
+      if (card) {
+        const category = await tx.category.findFirstOrThrow({
+          where: { userId: null, type: 'EXPENSE' },
+        });
+        await tx.transaction.create({
+          data: {
+            userId: user.id,
+            walletId: wallet.id,
+            categoryId: category.id,
+            type: 'EXPENSE',
+            amount: 3000000,
+            transactionDate: demoDate,
+            note: 'Chi tiêu trên sao kê mẫu',
+          },
+        });
+        await tx.cardStatement.create({
+          data: {
+            walletId: wallet.id,
+            amount: 3000000,
+            minimum: 150000,
+            closeDate: previous,
+            dueDate: due,
+          },
+        });
+      }
     }
-  }
-
-  // Reset sequence for categories table so subsequent inserts do not collide with seeded IDs
-  await prisma.$executeRawUnsafe(
-    `SELECT setval(pg_get_serial_sequence('categories', 'id'), COALESCE((SELECT MAX(id) FROM categories), 1), true);`,
-  );
-
-  console.log('Seeding demo user...');
-  const passwordHash = await bcrypt.hash('123456', 10);
-  const demoUser = await prisma.user.upsert({
-    where: { email: 'demo@haui.edu.vn' },
-    update: {
-      fullName: 'Người dùng Demo',
-      currency: 'VND',
-    },
-    create: {
-      email: 'demo@haui.edu.vn',
-      passwordHash,
-      fullName: 'Người dùng Demo',
-      currency: 'VND',
-    },
-  });
-
-  console.log('Seeding demo wallets...');
-  const demoWallets = [
-    {
-      id: 1,
-      name: 'Ví tiền mặt',
-      type: WalletType.CASH,
-      initialBalance: new Prisma.Decimal('2000000.00'),
-    },
-    {
-      id: 2,
-      name: 'Tài khoản MB Bank',
-      type: WalletType.BANK,
-      initialBalance: new Prisma.Decimal('15000000.00'),
-    },
-    {
-      id: 3,
-      name: 'Ví điện tử MoMo',
-      type: WalletType.E_WALLET,
-      initialBalance: new Prisma.Decimal('1500000.00'),
-    },
-  ];
-
-  for (const wallet of demoWallets) {
-    await prisma.wallet.upsert({
-      where: { id: wallet.id },
-      update: {
-        name: wallet.name,
-        type: wallet.type,
-        deletedAt: null,
-      },
-      create: {
-        id: wallet.id,
-        userId: demoUser.id,
-        name: wallet.name,
-        type: wallet.type,
-        initialBalance: wallet.initialBalance,
-        balance: wallet.initialBalance,
-      },
+    const usd = await tx.wallet.findFirstOrThrow({
+      where: { userId: user.id, name: 'Ví USD' },
     });
-  }
-
-  await prisma.$executeRawUnsafe(
-    `SELECT setval(pg_get_serial_sequence('wallets', 'id'), COALESCE((SELECT MAX(id) FROM wallets), 1), true);`,
-  );
-
-  console.log('Seed completed successfully!');
-}
-
-main()
-  .catch((error) => {
-    console.error('Seed failed:', error);
-    process.exit(1);
-  })
-  .finally(async () => {
-    await prisma.$disconnect();
+    const cash = await tx.wallet.findFirstOrThrow({
+      where: { userId: user.id, name: 'Ví tiền mặt' },
+    });
+    for (const [type, w, value, note] of [
+      ['INCOME', usd, 100, 'Thu nhập USD'],
+      ['EXPENSE', cash, 50000, 'Bữa trưa'],
+    ] as const) {
+      const importId = 'demo-' + type;
+      if (
+        await tx.transaction.findFirst({ where: { userId: user.id, importId } })
+      )
+        continue;
+      const category = await tx.category.findFirstOrThrow({
+        where: { userId: null, type },
+      });
+      await tx.transaction.create({
+        data: {
+          userId: user.id,
+          walletId: w.id,
+          categoryId: category.id,
+          amount: value,
+          type,
+          importId,
+          note,
+          transactionDate: today,
+        },
+      });
+      await tx.wallet.update({
+        where: { id: w.id },
+        data: { balance: { increment: type === 'INCOME' ? value : -value } },
+      });
+    }
+    const samples = [
+      {
+        name: 'Lương & Phụ cấp',
+        type: 'INCOME',
+        amount: 3500000,
+        days: 6,
+        note: 'Lương mẫu',
+      },
+      {
+        name: 'Ăn uống',
+        type: 'EXPENSE',
+        amount: 125000,
+        days: 5,
+        note: 'Ăn uống',
+      },
+      {
+        name: 'Di chuyển',
+        type: 'EXPENSE',
+        amount: 70000,
+        days: 4,
+        note: 'Đi lại',
+      },
+      {
+        name: 'Mua sắm & Giải trí',
+        type: 'EXPENSE',
+        amount: 260000,
+        days: 3,
+        note: 'Mua sắm',
+      },
+      {
+        name: 'Nhà cửa & Hóa đơn',
+        type: 'EXPENSE',
+        amount: 450000,
+        days: 2,
+        note: 'Tiền điện nước',
+      },
+      {
+        name: 'Học tập & Sức khỏe',
+        type: 'EXPENSE',
+        amount: 180000,
+        days: 1,
+        note: 'Sách và sức khỏe',
+      },
+    ] as const;
+    await tx.$queryRaw`SELECT id FROM wallets WHERE id=${cash.id} FOR UPDATE`;
+    for (const [index, sample] of samples.entries()) {
+      const importId = 'demo-detail-v2-' + index;
+      if (
+        await tx.transaction.findFirst({ where: { userId: user.id, importId } })
+      )
+        continue;
+      const wallet = await tx.wallet.findUniqueOrThrow({
+        where: { id: cash.id },
+      });
+      if (
+        wallet.deletedAt ||
+        wallet.isArchived ||
+        wallet.reviewRequired ||
+        wallet.currency !== 'VND'
+      )
+        continue;
+      const category = await tx.category.findFirst({
+        where: {
+          userId: null,
+          name: sample.name,
+          type: sample.type,
+          deletedAt: null,
+        },
+      });
+      if (!category) continue;
+      const delta = new Prisma.Decimal(
+        sample.type === 'INCOME' ? sample.amount : -sample.amount,
+      );
+      if (wallet.balance.plus(delta).lt(0)) continue;
+      const on = new Date(date);
+      on.setUTCDate(Math.max(1, date.getUTCDate() - sample.days));
+      const transactionDate = new Date(
+        on.toISOString().slice(0, 10) + 'T12:00:00+07:00',
+      );
+      await tx.transaction.create({
+        data: {
+          userId: user.id,
+          walletId: cash.id,
+          categoryId: category.id,
+          type: sample.type,
+          amount: sample.amount,
+          note: sample.note,
+          transactionDate,
+          importId,
+        },
+      });
+      await tx.wallet.update({
+        where: { id: cash.id },
+        data: { balance: { increment: delta } },
+      });
+    }
+    for (const when of [date, previous])
+      for (const [currency, value] of [
+        ['EUR', '0.9'],
+        ['VND', '25000'],
+      ]) {
+        await tx.fxRate.createMany({
+          data: [
+            {
+              date: when,
+              currency,
+              perUsd: new Prisma.Decimal(value),
+              source: 'Demo fixture',
+            },
+          ],
+          skipDuplicates: true,
+        });
+      }
   });
+} finally {
+  await db.$disconnect();
+}

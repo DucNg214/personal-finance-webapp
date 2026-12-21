@@ -15,9 +15,10 @@ const USER_PUBLIC_SELECT = {
   updatedAt: true,
 } as const;
 
+import {RedisService} from '../redis/redis.service.js';
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService,private readonly redis:RedisService) {}
 
   async getMe(userId: number) {
     const user = await this.prisma.user.findUnique({
@@ -39,7 +40,7 @@ export class UsersService {
   async updateProfile(userId: number, dto: UpdateProfileDto) {
     await this.getMe(userId);
 
-    return this.prisma.user.update({
+    const profile=await this.prisma.user.update({
       where: { id: userId },
       data: {
         ...(dto.fullName !== undefined ? { fullName: dto.fullName.trim() } : {}),
@@ -49,6 +50,7 @@ export class UsersService {
       },
       select: USER_PUBLIC_SELECT,
     });
+    await this.redis.delByPattern(`cache:analytics:${userId}:*`);return profile;
   }
 
   async changePassword(userId: number, dto: ChangePasswordDto) {
@@ -82,7 +84,7 @@ export class UsersService {
 
     await this.prisma.user.update({
       where: { id: userId },
-      data: { passwordHash: newHash },
+      data: { passwordHash: newHash,sessionVersion:{increment:1} },
     });
 
     return { passwordChanged: true };

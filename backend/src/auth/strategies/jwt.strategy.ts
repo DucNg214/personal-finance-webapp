@@ -7,7 +7,9 @@ import { ErrorCode } from '../../common/exceptions/error-codes.enum.js';
 import type { AuthenticatedUser } from '../../common/interfaces/authenticated-user.interface.js';
 import { RedisService } from '../../redis/redis.service.js';
 
+import {PrismaService} from '../../prisma/prisma.service.js';
 export interface AccessTokenPayload {
+  version?:number;
   sub: number;
   email: string;
   jti: string;
@@ -18,7 +20,7 @@ export interface AccessTokenPayload {
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   constructor(
-    configService: ConfigService,
+    configService: ConfigService,private readonly prisma:PrismaService,
     private readonly redisService: RedisService,
   ) {
     super({
@@ -33,7 +35,8 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       `blacklist:${payload.jti}`,
     );
 
-    if (isBlacklisted) {
+    const account=await this.prisma.user.findUnique({where:{id:payload.sub},select:{sessionVersion:true}});
+    if (isBlacklisted || !account || account.sessionVersion!==(payload.version??0)) {
       throw new BusinessException(
         ErrorCode.TOKEN_INVALID_OR_EXPIRED,
         'Token đã bị thu hồi',

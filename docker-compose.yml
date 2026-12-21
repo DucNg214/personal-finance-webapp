@@ -3,8 +3,6 @@ services:
     image: postgres:16-alpine
     container_name: pfm_postgres
     restart: unless-stopped
-    ports:
-      - '${POSTGRES_PORT:-5432}:5432'
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-pfm_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pfm_password}
@@ -27,8 +25,6 @@ services:
     image: redis:7-alpine
     container_name: pfm_redis
     restart: unless-stopped
-    ports:
-      - '${REDIS_PORT:-6379}:6379'
     command: ['redis-server', '--appendonly', 'yes']
     volumes:
       - pfm_redisdata:/data
@@ -44,9 +40,10 @@ services:
       dockerfile: Dockerfile
     container_name: pfm_backend
     restart: unless-stopped
-    ports:
-      - '${PORT:-3000}:3000'
     environment:
+      APP_ENV: demo
+      TRUST_PROXY_HOPS: '1'
+      APP_ORIGINS: ${APP_ORIGINS:-http://localhost,http://localhost:5173}
       PORT: 3000
       TZ: Asia/Ho_Chi_Minh
       DATABASE_URL: postgresql://${POSTGRES_USER:-pfm_user}:${POSTGRES_PASSWORD:-pfm_password}@postgres:5432/${POSTGRES_DB:-pfm_db}?schema=public

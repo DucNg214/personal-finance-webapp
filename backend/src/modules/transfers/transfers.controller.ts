@@ -31,6 +31,14 @@ export class TransfersController {
     return this.transfersService.create(user.id, dto, idempotencyKey);
   }
 
+  @Get('by-key')
+  findByKey(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('idempotency-key') key: string,
+  ) {
+    return this.transfersService.findByKey(user.id, key);
+  }
+
   @Get()
   findAll(
     @CurrentUser() user: AuthenticatedUser,

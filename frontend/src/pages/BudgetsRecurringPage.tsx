@@ -1,31 +1,20 @@
-import {
-  Play,
-  Plus,
-  Power,
-  Trash2,
-  X,
-} from 'lucide-react';
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type FormEvent,
-} from 'react';
+import { History, Pencil, Play, Plus, Power, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   budgetsApi,
   categoriesApi,
   recurringApi,
   walletsApi,
 } from '../api/services';
-import { useToast } from '../context/ToastContext';
+import BudgetFormModal from '../components/BudgetFormModal';
+import RecurringFormModal from '../components/RecurringFormModal';
+import RecurringHistoryModal from '../components/RecurringHistoryModal';
+import { useToast } from '../context/toastContextStore';
 import type {
-  BudgetPeriod,
   BudgetProgress,
   CategoryTreeNode,
-  RecurringFrequency,
+  RecurringRun,
   RecurringTransaction,
-  TransactionType,
   Wallet,
 } from '../types';
 import {
@@ -34,38 +23,33 @@ import {
   formatCurrency,
   formatDateVN,
   FREQUENCY_LABELS,
-  getCurrentMonthRangeVN,
-  getTodayVN,
 } from '../utils/format';
 
 export default function BudgetsRecurringPage() {
   const [budgets, setBudgets] = useState<BudgetProgress[]>([]);
-  const [recurringList, setRecurringList] = useState<RecurringTransaction[]>([]);
+  const [recurringList, setRecurringList] = useState<RecurringTransaction[]>(
+    [],
+  );
   const [wallets, setWallets] = useState<Wallet[]>([]);
   const [categoryTree, setCategoryTree] = useState<CategoryTreeNode[]>([]);
   const [loading, setLoading] = useState(true);
   const [runningCron, setRunningCron] = useState(false);
+  const [revision, setRevision] = useState(0);
 
-  // Budget Modal
-  const defaultRange = getCurrentMonthRangeVN();
   const [budgetModalOpen, setBudgetModalOpen] = useState(false);
-  const [bCategoryId, setBCategoryId] = useState('');
-  const [bAmount, setBAmount] = useState('');
-  const [bPeriod, setBPeriod] = useState<BudgetPeriod>('MONTHLY');
-  const [bStartDate, setBStartDate] = useState(defaultRange.fromDate);
-  const [bEndDate, setBEndDate] = useState(defaultRange.toDate);
+  const [editingBudget, setEditingBudget] = useState<BudgetProgress | null>(
+    null,
+  );
 
-  // Recurring Modal
   const [recModalOpen, setRecModalOpen] = useState(false);
-  const [rType, setRType] = useState<TransactionType>('EXPENSE');
-  const [rWalletId, setRWalletId] = useState('');
-  const [rCategoryId, setRCategoryId] = useState('');
-  const [rAmount, setRAmount] = useState('');
-  const [rFrequency, setRFrequency] = useState<RecurringFrequency>('MONTHLY');
-  const [rStartDate, setRStartDate] = useState(getTodayVN());
-  const [rNote, setRNote] = useState('');
+  const [editingRecurring, setEditingRecurring] =
+    useState<RecurringTransaction | null>(null);
 
-  const [submitting, setSubmitting] = useState(false);
+  const [history, setHistory] = useState<{
+    name: string;
+    rows: RecurringRun[];
+  } | null>(null);
+
   const { showToast } = useToast();
 
   const flatCategories = useMemo(
@@ -76,107 +60,47 @@ export default function BudgetsRecurringPage() {
     () => flatCategories.filter((c) => c.type === 'EXPENSE'),
     [flatCategories],
   );
-  const recurringCategories = useMemo(
-    () => flatCategories.filter((c) => c.type === rType),
-    [flatCategories, rType],
-  );
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [bList, rList, wList, cTree] = await Promise.all([
-        budgetsApi.list(),
-        recurringApi.list(),
-        walletsApi.list(),
-        categoriesApi.list(),
-      ]);
-      setBudgets(bList);
-      setRecurringList(rList);
-      setWallets(wList);
-      setCategoryTree(cTree);
-    } catch (err) {
-      showToast('error', 'Không thể tải dữ liệu', extractErrorMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [showToast]);
+  const reloadAll = useCallback(async () => {
+    setRevision((v) => v + 1);
+  }, []);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
-
-  const openBudgetModal = () => {
-    setBCategoryId(expenseCategories[0] ? String(expenseCategories[0].id) : '');
-    setBAmount('');
-    setBPeriod('MONTHLY');
-    setBStartDate(defaultRange.fromDate);
-    setBEndDate(defaultRange.toDate);
-    setBudgetModalOpen(true);
-  };
-
-  const handleCreateBudget = async (e: FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    try {
-      await budgetsApi.create({
-        categoryId: Number(bCategoryId),
-        amount: Number(bAmount),
-        period: bPeriod,
-        startDate: bStartDate,
-        endDate: bEndDate,
+    let active = true;
+    Promise.all([
+      budgetsApi.list(),
+      recurringApi.list(),
+      walletsApi.list(),
+      categoriesApi.list(),
+    ])
+      .then(([bList, rList, wList, cTree]) => {
+        if (!active) return;
+        setBudgets(bList);
+        setRecurringList(rList);
+        setWallets(wList);
+        setCategoryTree(cTree);
+      })
+      .catch((err) => {
+        if (active) {
+          showToast('error', 'Không thể tải dữ liệu', extractErrorMessage(err));
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
-      showToast('success', 'Đã tạo ngân sách mới');
-      setBudgetModalOpen(false);
-      await loadAll();
-    } catch (err) {
-      showToast('error', 'Tạo ngân sách thất bại', extractErrorMessage(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
+    return () => {
+      active = false;
+    };
+  }, [showToast, revision]);
 
   const handleDeleteBudget = async (id: number) => {
     if (!window.confirm('Xóa ngân sách này?')) return;
     try {
       await budgetsApi.remove(id);
       showToast('success', 'Đã xóa ngân sách');
-      await loadAll();
+      await reloadAll();
     } catch (err) {
       showToast('error', 'Xóa ngân sách thất bại', extractErrorMessage(err));
-    }
-  };
-
-  const openRecModal = () => {
-    setRType('EXPENSE');
-    setRWalletId(wallets[0] ? String(wallets[0].id) : '');
-    setRCategoryId(expenseCategories[0] ? String(expenseCategories[0].id) : '');
-    setRAmount('');
-    setRFrequency('MONTHLY');
-    setRStartDate(getTodayVN());
-    setRNote('');
-    setRecModalOpen(true);
-  };
-
-  const handleCreateRecurring = async (e: FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    try {
-      await recurringApi.create({
-        walletId: Number(rWalletId),
-        categoryId: Number(rCategoryId),
-        type: rType,
-        amount: Number(rAmount),
-        frequency: rFrequency,
-        startDate: rStartDate,
-        note: rNote.trim() || undefined,
-      });
-      showToast('success', 'Đã tạo lịch giao dịch định kỳ');
-      setRecModalOpen(false);
-      await loadAll();
-    } catch (err) {
-      showToast('error', 'Tạo lịch định kỳ thất bại', extractErrorMessage(err));
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -184,7 +108,7 @@ export default function BudgetsRecurringPage() {
     try {
       await recurringApi.toggle(id);
       showToast('success', 'Đã cập nhật trạng thái lịch định kỳ');
-      await loadAll();
+      await reloadAll();
     } catch (err) {
       showToast('error', 'Thao tác thất bại', extractErrorMessage(err));
     }
@@ -195,7 +119,7 @@ export default function BudgetsRecurringPage() {
     try {
       await recurringApi.remove(id);
       showToast('success', 'Đã xóa lịch định kỳ');
-      await loadAll();
+      await reloadAll();
     } catch (err) {
       showToast('error', 'Xóa thất bại', extractErrorMessage(err));
     }
@@ -210,11 +134,20 @@ export default function BudgetsRecurringPage() {
         'Đã chạy tác vụ giao dịch định kỳ',
         `Xử lý: ${res.processed} | Thành công: ${res.succeeded} | Lỗi: ${res.failed}`,
       );
-      await loadAll();
+      await reloadAll();
     } catch (err) {
       showToast('error', 'Chạy tác vụ thất bại', extractErrorMessage(err));
     } finally {
       setRunningCron(false);
+    }
+  };
+
+  const handleOpenHistory = async (rec: RecurringTransaction) => {
+    try {
+      const rows = await recurringApi.history(rec.id);
+      setHistory({ name: rec.note ?? rec.category.name, rows });
+    } catch (err) {
+      showToast('error', 'Tải lịch sử thất bại', extractErrorMessage(err));
     }
   };
 
@@ -233,7 +166,10 @@ export default function BudgetsRecurringPage() {
           </div>
           <button
             type="button"
-            onClick={openBudgetModal}
+            onClick={() => {
+              setEditingBudget(null);
+              setBudgetModalOpen(true);
+            }}
             className="flex items-center gap-2 self-start rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
@@ -247,7 +183,8 @@ export default function BudgetsRecurringPage() {
           </div>
         ) : budgets.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
-            Chưa có ngân sách nào. Hãy thiết lập hạn mức cho các danh mục chi tiêu chính.
+            Chưa có ngân sách nào. Hãy thiết lập hạn mức cho các danh mục chi
+            tiêu chính.
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -277,7 +214,7 @@ export default function BudgetsRecurringPage() {
                         {formatDateVN(b.startDate)} – {formatDateVN(b.endDate)}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <span
                         className={`rounded-lg px-2.5 py-1 text-xs font-bold tabular-nums ${badgeStyle}`}
                       >
@@ -285,6 +222,18 @@ export default function BudgetsRecurringPage() {
                       </span>
                       <button
                         type="button"
+                        aria-label={`Chỉnh sửa ngân sách ${b.category.name}`}
+                        onClick={() => {
+                          setEditingBudget(b);
+                          setBudgetModalOpen(true);
+                        }}
+                        className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      >
+                        <Pencil className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Xóa ngân sách ${b.category.name}`}
                         onClick={() => void handleDeleteBudget(b.id)}
                         className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                       >
@@ -293,7 +242,6 @@ export default function BudgetsRecurringPage() {
                     </div>
                   </div>
 
-                  {/* Progress bar */}
                   <div className="mt-4 h-3 w-full overflow-hidden rounded-full bg-slate-100">
                     <div
                       className={`h-full rounded-full transition-all ${barColor}`}
@@ -305,13 +253,13 @@ export default function BudgetsRecurringPage() {
                     <span className="text-slate-500">
                       Đã chi:{' '}
                       <strong className="text-slate-800">
-                        {formatCurrency(b.spentAmount)}
+                        {formatCurrency(b.spentAmount, b.currency)}
                       </strong>
                     </span>
                     <span className="text-slate-500">
                       Hạn mức:{' '}
                       <strong className="text-slate-800">
-                        {formatCurrency(b.amount)}
+                        {formatCurrency(b.amount, b.currency)}
                       </strong>
                     </span>
                   </div>
@@ -347,7 +295,10 @@ export default function BudgetsRecurringPage() {
 
             <button
               type="button"
-              onClick={openRecModal}
+              onClick={() => {
+                setEditingRecurring(null);
+                setRecModalOpen(true);
+              }}
               className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
             >
               <Plus className="h-4 w-4" />
@@ -407,7 +358,7 @@ export default function BudgetsRecurringPage() {
                         }`}
                       >
                         {rec.type === 'INCOME' ? '+' : '-'}
-                        {formatCurrency(rec.amount)}
+                        {formatCurrency(rec.amount, rec.wallet.currency)}
                       </td>
                       <td className="px-4 py-3 text-center">
                         <span
@@ -423,7 +374,27 @@ export default function BudgetsRecurringPage() {
                       <td className="whitespace-nowrap px-4 py-3 text-right">
                         <button
                           type="button"
+                          aria-label={`Chỉnh sửa lịch ${rec.category.name}`}
+                          onClick={() => {
+                            setEditingRecurring(rec);
+                            setRecModalOpen(true);
+                          }}
+                          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Xem lịch sử lịch ${rec.category.name}`}
+                          onClick={() => void handleOpenHistory(rec)}
+                          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-blue-600"
+                        >
+                          <History className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
                           title="Bật / Tắt"
+                          aria-label={`Bật hoặc tắt lịch ${rec.category.name}`}
                           onClick={() => void handleToggleRecurring(rec.id)}
                           className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-emerald-600"
                         >
@@ -432,6 +403,7 @@ export default function BudgetsRecurringPage() {
                         <button
                           type="button"
                           title="Xóa"
+                          aria-label={`Xóa lịch ${rec.category.name}`}
                           onClick={() => void handleDeleteRecurring(rec.id)}
                           className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                         >
@@ -447,281 +419,31 @@ export default function BudgetsRecurringPage() {
         </div>
       </section>
 
-      {/* Budget Modal */}
       {budgetModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                Thiết lập ngân sách mới
-              </h3>
-              <button
-                type="button"
-                onClick={() => setBudgetModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateBudget} className="space-y-4">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Danh mục chi tiêu
-                </label>
-                <select
-                  required
-                  value={bCategoryId}
-                  onChange={(e) => setBCategoryId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                >
-                  {expenseCategories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Hạn mức (VND)
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    required
-                    value={bAmount}
-                    onChange={(e) => setBAmount(e.target.value)}
-                    placeholder="2000000"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Chu kỳ
-                  </label>
-                  <select
-                    value={bPeriod}
-                    onChange={(e) => setBPeriod(e.target.value as BudgetPeriod)}
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  >
-                    <option value="MONTHLY">Theo tháng</option>
-                    <option value="WEEKLY">Theo tuần</option>
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Từ ngày
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={bStartDate}
-                    onChange={(e) => setBStartDate(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Đến ngày
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={bEndDate}
-                    onChange={(e) => setBEndDate(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setBudgetModalOpen(false)}
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
-                >
-                  {submitting ? 'Đang lưu...' : 'Tạo ngân sách'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <BudgetFormModal
+          editingBudget={editingBudget}
+          expenseCategories={expenseCategories}
+          onDismiss={() => setBudgetModalOpen(false)}
+          onSaved={reloadAll}
+        />
       )}
 
-      {/* Recurring Modal */}
       {recModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                Thêm lịch giao dịch định kỳ
-              </h3>
-              <button
-                type="button"
-                onClick={() => setRecModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateRecurring} className="space-y-4">
-              <div className="grid grid-cols-2 rounded-xl bg-slate-100 p-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRType('EXPENSE');
-                    const first = flatCategories.find((c) => c.type === 'EXPENSE');
-                    setRCategoryId(first ? String(first.id) : '');
-                  }}
-                  className={`rounded-lg py-2 text-sm font-semibold ${
-                    rType === 'EXPENSE'
-                      ? 'bg-rose-600 text-white'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  Chi tiêu
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRType('INCOME');
-                    const first = flatCategories.find((c) => c.type === 'INCOME');
-                    setRCategoryId(first ? String(first.id) : '');
-                  }}
-                  className={`rounded-lg py-2 text-sm font-semibold ${
-                    rType === 'INCOME'
-                      ? 'bg-emerald-600 text-white'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  Thu nhập
-                </button>
-              </div>
+        <RecurringFormModal
+          editingRecurring={editingRecurring}
+          wallets={wallets}
+          flatCategories={flatCategories}
+          onDismiss={() => setRecModalOpen(false)}
+          onSaved={reloadAll}
+        />
+      )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Ví
-                  </label>
-                  <select
-                    required
-                    value={rWalletId}
-                    onChange={(e) => setRWalletId(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  >
-                    {wallets.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Tần suất
-                  </label>
-                  <select
-                    value={rFrequency}
-                    onChange={(e) =>
-                      setRFrequency(e.target.value as RecurringFrequency)
-                    }
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  >
-                    <option value="DAILY">Hằng ngày</option>
-                    <option value="WEEKLY">Hằng tuần</option>
-                    <option value="MONTHLY">Hằng tháng</option>
-                    <option value="YEARLY">Hằng năm</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Danh mục
-                </label>
-                <select
-                  required
-                  value={rCategoryId}
-                  onChange={(e) => setRCategoryId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                >
-                  {recurringCategories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Số tiền (VND)
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    required
-                    value={rAmount}
-                    onChange={(e) => setRAmount(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    Ngày bắt đầu
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={rStartDate}
-                    onChange={(e) => setRStartDate(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Ghi chú
-                </label>
-                <input
-                  type="text"
-                  value={rNote}
-                  onChange={(e) => setRNote(e.target.value)}
-                  placeholder="Ví dụ: Tiền Internet FPT"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setRecModalOpen(false)}
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-                >
-                  {submitting ? 'Đang lưu...' : 'Tạo lịch định kỳ'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {history && (
+        <RecurringHistoryModal
+          title={history.name}
+          rows={history.rows}
+          onDismiss={() => setHistory(null)}
+        />
       )}
     </div>
   );

@@ -52,14 +52,15 @@ export class ImportExportController {
       required: ['file'],
     },
   })
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file',{limits:{fileSize:2*1024*1024,files:1}}))
   importTransactions(
     @CurrentUser() user: AuthenticatedUser,
+    @Query('preview') preview:string,
     @UploadedFile() file?: { buffer: Buffer },
   ) {
     return this.importExportService.importTransactionsCsv(
       user.id,
-      file?.buffer,
+      file?.buffer, preview==='true',
     );
   }
 }

@@ -42,8 +42,13 @@ export class RecurringController {
 
   @Post('run-now')
   @HttpCode(HttpStatus.OK)
-  runNow() {
-    return this.recurringService.runNow();
+  runNow(@CurrentUser() user:AuthenticatedUser) {
+    return this.recurringService.runNow(user.id);
+  }
+
+  @Get(':id/history')
+  history(@CurrentUser() user:AuthenticatedUser,@Param('id',ParseIntPipe) id:number) {
+    return this.recurringService.history(user.id,id);
   }
 
   @Put(':id')

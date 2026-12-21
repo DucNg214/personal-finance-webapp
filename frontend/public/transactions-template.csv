@@ -1,0 +1,2 @@
+transactionDate,type,amount,walletId,categoryId,note,importId
+2026-12-01,EXPENSE,50000,Ví tiền mặt,Ăn uống,Bữa trưa,sample-lunch-1

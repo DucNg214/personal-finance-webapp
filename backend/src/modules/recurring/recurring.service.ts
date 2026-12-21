@@ -1,7 +1,8 @@
+import { advanceDate } from '../../common/recurrence.js';
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron } from '@nestjs/schedule';
-import { Prisma, RecurringFrequency, TransactionType } from '@prisma/client';
+import { Prisma, TransactionType } from '@prisma/client';
 import { BusinessException } from '../../common/exceptions/business.exception.js';
 import { ErrorCode } from '../../common/exceptions/error-codes.enum.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
@@ -14,8 +15,16 @@ import {
   type RecurringFailedEvent,
 } from './events/recurring.events.js';
 
-const CRON_LOCK_TTL_SECONDS = 300;
+import {
+  applyDelta,
+  checkPrecision,
+  dateOnly,
+  invalid,
+  lockWallets,
+  vnDay,
+} from '../../common/finance.js';
 
+import { rebuildStatementAllocations } from '../finance/card-statement.service.js';
 @Injectable()
 export class RecurringService {
   private readonly logger = new Logger(RecurringService.name);
@@ -27,42 +36,46 @@ export class RecurringService {
   ) {}
 
   async create(userId: number, dto: CreateRecurringDto) {
-    const startDate = this.toDateOnly(dto.startDate);
-    const endDate = dto.endDate ? this.toDateOnly(dto.endDate) : null;
+    return this.prisma.$transaction(async (tx) => {
+      const startDate = this.toDateOnly(dto.startDate);
+      const endDate = dto.endDate ? this.toDateOnly(dto.endDate) : null;
 
-    if (endDate && endDate.getTime() < startDate.getTime()) {
-      throw new BusinessException(
-        ErrorCode.INVALID_BUDGET_PERIOD,
-        'Ngày kết thúc (endDate) phải lớn hơn hoặc bằng ngày bắt đầu (startDate)',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
+      if (endDate && endDate.getTime() < startDate.getTime()) {
+        throw new BusinessException(
+          ErrorCode.INVALID_BUDGET_PERIOD,
+          'Ngày kết thúc (endDate) phải lớn hơn hoặc bằng ngày bắt đầu (startDate)',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
 
-    await this.validateWalletAndCategory(
-      userId,
-      dto.walletId,
-      dto.categoryId,
-      dto.type,
-    );
-
-    return this.prisma.recurringTransaction.create({
-      data: {
+      const currency = await this.validateWalletAndCategory(
+        tx,
         userId,
-        walletId: dto.walletId,
-        categoryId: dto.categoryId,
-        type: dto.type,
-        amount: new Prisma.Decimal(dto.amount.toString()),
-        note: dto.note?.trim() ?? null,
-        frequency: dto.frequency,
-        startDate,
-        endDate,
-        nextRunDate: startDate,
-        isActive: true,
-      },
-      include: {
-        wallet: true,
-        category: true,
-      },
+        dto.walletId,
+        dto.categoryId,
+        dto.type,
+      );
+
+      checkPrecision(new Prisma.Decimal(dto.amount), currency);
+      return tx.recurringTransaction.create({
+        data: {
+          userId,
+          walletId: dto.walletId,
+          categoryId: dto.categoryId,
+          type: dto.type,
+          amount: new Prisma.Decimal(dto.amount.toString()),
+          note: dto.note?.trim() ?? null,
+          frequency: dto.frequency,
+          startDate,
+          endDate,
+          nextRunDate: startDate,
+          isActive: true,
+        },
+        include: {
+          wallet: true,
+          category: true,
+        },
+      });
     });
   }
 
@@ -78,66 +91,100 @@ export class RecurringService {
   }
 
   async update(userId: number, id: number, dto: UpdateRecurringDto) {
-    const existing = await this.findOwnedOrThrow(userId, id);
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM recurring_transactions WHERE user_id=${userId} AND id=${id} FOR UPDATE`;
+      const existing = await this.findOwnedOrThrow(userId, id, tx);
 
-    const walletId = dto.walletId ?? existing.walletId;
-    const categoryId = dto.categoryId ?? existing.categoryId;
-    const type = dto.type ?? existing.type;
-    const startDate = dto.startDate
-      ? this.toDateOnly(dto.startDate)
-      : existing.startDate;
-    const endDate =
-      dto.endDate !== undefined
-        ? dto.endDate
-          ? this.toDateOnly(dto.endDate)
-          : null
-        : existing.endDate;
-    const nextRunDate = dto.nextRunDate
-      ? this.toDateOnly(dto.nextRunDate)
-      : existing.nextRunDate;
+      const walletId = dto.walletId ?? existing.walletId;
+      const categoryId = dto.categoryId ?? existing.categoryId;
+      const type = dto.type ?? existing.type;
+      const startDate = dto.startDate
+        ? this.toDateOnly(dto.startDate)
+        : existing.startDate;
+      const endDate =
+        dto.endDate !== undefined
+          ? dto.endDate
+            ? this.toDateOnly(dto.endDate)
+            : null
+          : existing.endDate;
+      const nextRunDate = dto.nextRunDate
+        ? this.toDateOnly(dto.nextRunDate)
+        : dto.startDate && existing.nextRunDate < startDate
+          ? startDate
+          : existing.nextRunDate;
 
-    if (endDate && endDate.getTime() < startDate.getTime()) {
-      throw new BusinessException(
-        ErrorCode.INVALID_BUDGET_PERIOD,
-        'Ngày kết thúc (endDate) phải lớn hơn hoặc bằng ngày bắt đầu (startDate)',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
+      if (endDate && endDate.getTime() < startDate.getTime()) {
+        throw new BusinessException(
+          ErrorCode.INVALID_BUDGET_PERIOD,
+          'Ngày kết thúc (endDate) phải lớn hơn hoặc bằng ngày bắt đầu (startDate)',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
 
-    await this.validateWalletAndCategory(userId, walletId, categoryId, type);
-
-    return this.prisma.recurringTransaction.update({
-      where: { id: existing.id },
-      data: {
+      if (
+        nextRunDate < startDate ||
+        (endDate && nextRunDate > endDate && existing.isActive)
+      )
+        invalid('Kỳ chạy tiếp theo nằm ngoài thời gian hiệu lực');
+      const currency = await this.validateWalletAndCategory(
+        tx,
+        userId,
         walletId,
         categoryId,
         type,
-        ...(dto.amount !== undefined
-          ? { amount: new Prisma.Decimal(dto.amount.toString()) }
-          : {}),
-        ...(dto.note !== undefined ? { note: dto.note.trim() } : {}),
-        ...(dto.frequency !== undefined ? { frequency: dto.frequency } : {}),
-        startDate,
-        endDate,
-        nextRunDate,
-      },
-      include: {
-        wallet: true,
-        category: true,
-      },
+      );
+      checkPrecision(
+        new Prisma.Decimal(dto.amount ?? existing.amount),
+        currency,
+      );
+
+      return tx.recurringTransaction.update({
+        where: { id: existing.id },
+        data: {
+          walletId,
+          categoryId,
+          type,
+          ...(dto.amount !== undefined
+            ? { amount: new Prisma.Decimal(dto.amount.toString()) }
+            : {}),
+          ...(dto.note !== undefined ? { note: dto.note?.trim() || null } : {}),
+          ...(dto.frequency !== undefined ? { frequency: dto.frequency } : {}),
+          startDate,
+          endDate,
+          nextRunDate,
+        },
+        include: {
+          wallet: true,
+          category: true,
+        },
+      });
     });
   }
 
   async toggle(userId: number, id: number) {
-    const existing = await this.findOwnedOrThrow(userId, id);
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM recurring_transactions WHERE user_id=${userId} AND id=${id} FOR UPDATE`;
+      const existing = await this.findOwnedOrThrow(userId, id, tx);
 
-    return this.prisma.recurringTransaction.update({
-      where: { id: existing.id },
-      data: { isActive: !existing.isActive },
-      include: {
-        wallet: true,
-        category: true,
-      },
+      if (!existing.isActive) {
+        if (existing.endDate && existing.nextRunDate > existing.endDate)
+          invalid('Lịch đã kết thúc');
+        await this.validateWalletAndCategory(
+          tx,
+          userId,
+          existing.walletId,
+          existing.categoryId,
+          existing.type,
+        );
+      }
+      return tx.recurringTransaction.update({
+        where: { id: existing.id },
+        data: { isActive: !existing.isActive },
+        include: {
+          wallet: true,
+          category: true,
+        },
+      });
     });
   }
 
@@ -151,169 +198,175 @@ export class RecurringService {
 
   @Cron('0 5 0 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
   async handleDailyRecurringCron(): Promise<void> {
-    await this.executeDueRecurringTransactions(false);
+    await this.executeDue();
   }
 
-  async runNow() {
-    return this.executeDueRecurringTransactions(true);
+  runNow(userId: number) {
+    return this.executeDue(userId);
+  }
+  async history(userId: number, id: number) {
+    await this.findOwnedOrThrow(userId, id);
+    return this.prisma.recurringRun.findMany({
+      where: { recurringId: id },
+      orderBy: { dueDate: 'desc' },
+    });
   }
 
-  private async executeDueRecurringTransactions(releaseLockAfterRun: boolean) {
-    const todayStr = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-    }).format(new Date()); // YYYY-MM-DD in Asia/Ho_Chi_Minh
-    const todayDate = new Date(`${todayStr}T00:00:00.000Z`);
-    const lockKey = `lock:cron:recurring:${todayStr}`;
-
-    const acquired = await this.redisService.setNx(
-      lockKey,
-      '1',
-      CRON_LOCK_TTL_SECONDS,
-    );
-
-    if (!acquired) {
-      this.logger.log(
-        `Skipping recurring job: lock ${lockKey} is already held`,
-      );
-      return {
-        date: todayStr,
-        skippedByLock: true,
-        processed: 0,
-        succeeded: 0,
-        failed: 0,
-      };
-    }
-
-    let processed = 0;
-    let succeeded = 0;
-    let failed = 0;
-    const affectedUsers = new Set<number>();
-
-    try {
-      const dueItems = await this.prisma.recurringTransaction.findMany({
-        where: {
-          isActive: true,
-          nextRunDate: { lte: todayDate },
-        },
-        orderBy: { id: 'asc' },
-      });
-
-      for (const item of dueItems) {
-        processed += 1;
+  private async executeDue(userId?: number) {
+    const date = vnDay(new Date()),
+      today = dateOnly(date);
+    const schedules = await this.prisma.recurringTransaction.findMany({
+      where: {
+        ...(userId !== undefined ? { userId } : {}),
+        isActive: true,
+        nextRunDate: { lte: today },
+      },
+      select: {
+        id: true,
+        userId: true,
+        walletId: true,
+        type: true,
+        amount: true,
+      },
+      orderBy: { id: 'asc' },
+    });
+    let succeeded = 0,
+      failed = 0;
+    for (const schedule of schedules) {
+      for (;;) {
+        let attempted: Date | undefined;
         try {
           const outcome = await this.prisma.$transaction(async (tx) => {
-            const wallet = await tx.wallet.findFirst({
+            await tx.$queryRaw`SELECT id FROM recurring_transactions WHERE id=${schedule.id} AND user_id=${schedule.userId} FOR UPDATE`;
+            const item = await tx.recurringTransaction.findUnique({
+              where: { id: schedule.id },
+            });
+            if (!item || !item.isActive || item.nextRunDate > today) return;
+            const due = item.nextRunDate;
+            if (item.endDate && due > item.endDate) {
+              await tx.recurringTransaction.update({
+                where: { id: item.id },
+                data: { isActive: false },
+              });
+              return;
+            }
+            attempted = due;
+            const wallet = (
+              await lockWallets(tx, item.userId, [item.walletId])
+            ).get(item.walletId)!;
+            const category = await tx.category.findFirst({
               where: {
-                id: item.walletId,
-                userId: item.userId,
+                id: item.categoryId,
                 deletedAt: null,
+                type: wallet.type === 'CREDIT_CARD' ? 'EXPENSE' : item.type,
+                OR: [{ userId: item.userId }, { userId: null }],
               },
             });
-
-            if (!wallet) {
-              throw new Error(`Ví ${item.walletId} không tồn tại hoặc đã bị xóa`);
-            }
-
-            let nextBalance: Prisma.Decimal;
-            if (item.type === TransactionType.INCOME) {
-              nextBalance = wallet.balance.plus(item.amount);
-            } else {
-              if (!wallet.balance.gte(item.amount)) {
-                throw new Error(
-                  `Số dư ví ${wallet.name} (${wallet.balance.toString()}) không đủ để chi ${item.amount.toString()}`,
-                );
-              }
-              nextBalance = wallet.balance.minus(item.amount);
-            }
-
-            await tx.wallet.update({
-              where: { id: wallet.id },
-              data: { balance: nextBalance },
-            });
-
-            const createdTx = await tx.transaction.create({
-              data: {
-                userId: item.userId,
-                walletId: item.walletId,
-                categoryId: item.categoryId,
-                type: item.type,
-                amount: item.amount,
-                note: item.note ?? 'Giao dịch định kỳ tự động',
-                transactionDate: new Date(),
-                recurringId: item.id,
-              },
-            });
-
-            const nextRunDate = this.advanceDate(
-              item.nextRunDate,
-              item.frequency,
+            if (!category) invalid('Danh mục không còn hoạt động');
+            checkPrecision(item.amount, wallet.currency);
+            const transactionDate = new Date(
+              due.toISOString().slice(0, 10) + 'T00:00:00+07:00',
             );
-            const stillActive =
-              item.endDate === null ||
-              nextRunDate.getTime() <= item.endDate.getTime();
-
+            const key = { recurringId: item.id, dueDate: due };
+            const prior = await tx.recurringRun.findUnique({
+              where: { recurringId_dueDate: key },
+            });
+            let transactionId = prior?.transactionId;
+            if (!transactionId) {
+              await applyDelta(
+                tx,
+                wallet,
+                item.type === 'INCOME' ? item.amount : item.amount.neg(),
+                transactionDate,
+              );
+              const entry = await tx.transaction.create({
+                data: {
+                  userId: item.userId,
+                  walletId: item.walletId,
+                  categoryId: item.categoryId,
+                  type: item.type,
+                  isCardRefund:
+                    wallet.type === 'CREDIT_CARD' && item.type === 'INCOME',
+                  amount: item.amount,
+                  note: item.note,
+                  recurringId: item.id,
+                  transactionDate,
+                },
+              });
+              if (wallet.type === 'CREDIT_CARD')
+                await rebuildStatementAllocations(tx, wallet.id);
+              transactionId = entry.id;
+              await tx.recurringRun.upsert({
+                where: { recurringId_dueDate: key },
+                create: { ...key, transactionId: entry.id },
+                update: { transactionId: entry.id, error: null },
+              });
+            }
+            const next = advanceDate(due, item.frequency, item.startDate);
             await tx.recurringTransaction.update({
               where: { id: item.id },
               data: {
-                nextRunDate,
-                isActive: stillActive,
+                nextRunDate: next,
+                isActive: !item.endDate || next <= item.endDate,
               },
             });
-
-            return { createdTx, nextRunDate, stillActive };
+            return {
+              recurringId: item.id,
+              transactionId,
+              userId: item.userId,
+              walletId: item.walletId,
+              type: item.type,
+              amount: item.amount.toString(),
+              nextRunDate: next.toISOString().slice(0, 10),
+              isActive: !item.endDate || next <= item.endDate,
+            } satisfies RecurringExecutedEvent;
           });
-
-          succeeded += 1;
-          affectedUsers.add(item.userId);
-
-          const executedEvent: RecurringExecutedEvent = {
-            recurringId: item.id,
-            transactionId: outcome.createdTx.id,
-            userId: item.userId,
-            walletId: item.walletId,
-            type: item.type,
-            amount: item.amount.toString(),
-            nextRunDate: outcome.nextRunDate.toISOString().slice(0, 10),
-            isActive: outcome.stillActive,
-          };
-          this.eventEmitter.emit(RECURRING_EVENTS.EXECUTED, executedEvent);
+          if (!outcome) break;
+          succeeded++;
+          this.eventEmitter.emit(RECURRING_EVENTS.EXECUTED, outcome);
         } catch (error) {
-          failed += 1;
-          const reason =
-            error instanceof Error ? error.message : String(error);
-
-          const failedEvent: RecurringFailedEvent = {
-            recurringId: item.id,
-            userId: item.userId,
-            walletId: item.walletId,
-            type: item.type,
-            amount: item.amount.toString(),
-            reason,
-          };
-          this.eventEmitter.emit(RECURRING_EVENTS.FAILED, failedEvent);
+          failed++;
+          if (attempted) {
+            const message =
+              error instanceof BusinessException
+                ? error.message
+                : 'Không thể ghi kỳ giao dịch';
+            await this.prisma
+              .$executeRaw`INSERT INTO recurring_runs (recurring_id,due_date,error,updated_at)
+              SELECT id,${attempted}::date,${message},now() FROM recurring_transactions WHERE id=${schedule.id}
+              ON CONFLICT (recurring_id,due_date) DO UPDATE SET error=EXCLUDED.error,updated_at=now() WHERE recurring_runs.transaction_id IS NULL`;
+          }
+          this.eventEmitter.emit(RECURRING_EVENTS.FAILED, {
+            ...schedule,
+            recurringId: schedule.id,
+            amount: schedule.amount.toString(),
+            reason:
+              error instanceof BusinessException
+                ? error.message
+                : 'Kỳ chưa thực hiện được',
+          } satisfies RecurringFailedEvent);
+          break;
         }
       }
-
-      for (const uid of affectedUsers) {
-        await this.redisService.delByPattern(`cache:analytics:${uid}:*`);
-      }
-
-      return {
-        date: todayStr,
-        skippedByLock: false,
-        processed,
-        succeeded,
-        failed,
-      };
-    } finally {
-      if (releaseLockAfterRun) {
-        await this.redisService.del(lockKey);
-      }
+      await this.redisService.delByPattern(
+        `cache:analytics:${schedule.userId}:*`,
+      );
     }
+    return {
+      date,
+      skippedByLock: false,
+      processed: succeeded + failed,
+      succeeded,
+      failed,
+    };
   }
 
-  private async findOwnedOrThrow(userId: number, id: number) {
-    const existing = await this.prisma.recurringTransaction.findFirst({
+  private async findOwnedOrThrow(
+    userId: number,
+    id: number,
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
+    const existing = await db.recurringTransaction.findFirst({
       where: { id, userId },
     });
 
@@ -329,25 +382,16 @@ export class RecurringService {
   }
 
   private async validateWalletAndCategory(
+    tx: Prisma.TransactionClient,
     userId: number,
     walletId: number,
     categoryId: number,
     type: TransactionType,
-  ): Promise<void> {
-    const wallet = await this.prisma.wallet.findFirst({
-      where: { id: walletId, userId, deletedAt: null },
-      select: { id: true },
-    });
-
-    if (!wallet) {
-      throw new BusinessException(
-        ErrorCode.WALLET_NOT_FOUND,
-        `Không tìm thấy ví với id ${walletId}`,
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    const category = await this.prisma.category.findFirst({
+  ): Promise<string> {
+    const wallet = (await lockWallets(tx, userId, [walletId])).get(walletId)!;
+    if (wallet.isArchived || wallet.reviewRequired)
+      invalid('Ví chưa sẵn sàng ghi sổ');
+    const category = await tx.category.findFirst({
       where: {
         id: categoryId,
         deletedAt: null,
@@ -364,46 +408,17 @@ export class RecurringService {
       );
     }
 
-    if (category.type !== type) {
+    if (category.type !== (wallet.type === 'CREDIT_CARD' ? 'EXPENSE' : type)) {
       throw new BusinessException(
         ErrorCode.CATEGORY_TYPE_MISMATCH,
         `Danh mục "${category.name}" có loại ${category.type}, không khớp với giao dịch ${type}`,
         HttpStatus.BAD_REQUEST,
       );
     }
+    return wallet.currency;
   }
 
   private toDateOnly(raw: string): Date {
-    return new Date(`${raw.slice(0, 10)}T00:00:00.000Z`);
-  }
-
-  private advanceDate(date: Date, frequency: RecurringFrequency): Date {
-    const year = date.getUTCFullYear();
-    const month = date.getUTCMonth();
-    const day = date.getUTCDate();
-
-    switch (frequency) {
-      case RecurringFrequency.DAILY:
-        return new Date(Date.UTC(year, month, day + 1));
-      case RecurringFrequency.WEEKLY:
-        return new Date(Date.UTC(year, month, day + 7));
-      case RecurringFrequency.MONTHLY: {
-        const targetMonth = month + 1;
-        const lastDayOfTargetMonth = new Date(
-          Date.UTC(year, targetMonth + 1, 0),
-        ).getUTCDate();
-        return new Date(
-          Date.UTC(year, targetMonth, Math.min(day, lastDayOfTargetMonth)),
-        );
-      }
-      case RecurringFrequency.YEARLY: {
-        const lastDayOfMonth = new Date(
-          Date.UTC(year + 1, month + 1, 0),
-        ).getUTCDate();
-        return new Date(
-          Date.UTC(year + 1, month, Math.min(day, lastDayOfMonth)),
-        );
-      }
-    }
+    return dateOnly(raw);
   }
 }

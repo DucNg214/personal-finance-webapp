@@ -6,7 +6,7 @@ export class ChangePasswordDto {
   currentPassword: string;
 
   @IsString()
-  @MinLength(6, { message: 'Mật khẩu mới phải có ít nhất 6 ký tự' })
+  @MinLength(12, { message: 'Mật khẩu mới phải có ít nhất 12 ký tự' })
   @MaxLength(72)
   newPassword: string;
 }

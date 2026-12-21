@@ -2,7 +2,7 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import bcrypt from 'bcryptjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { BusinessException } from '../common/exceptions/business.exception.js';
 import { ErrorCode } from '../common/exceptions/error-codes.enum.js';
 import type { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface.js';
@@ -17,6 +17,7 @@ interface RefreshTokenPayload {
   sub: number;
   email: string;
   tokenId: string;
+  version: number;
 }
 
 @Injectable()
@@ -36,6 +37,14 @@ export class AuthService {
       this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
     this.refreshSecret =
       this.configService.getOrThrow<string>('JWT_REFRESH_SECRET');
+    if (
+      (process.env.APP_ENV ?? process.env.NODE_ENV) === 'production' &&
+      ([this.accessSecret, this.refreshSecret].some(
+        (s) => s.length < 32 || s.includes('change-in-production'),
+      ) ||
+        this.accessSecret === this.refreshSecret)
+    )
+      throw new Error('Cần hai JWT secret riêng, mỗi secret ít nhất 32 ký tự');
     this.accessTtlSeconds = this.parseDurationToSeconds(
       this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '15m'),
       15 * 60,
@@ -84,9 +93,20 @@ export class AuthService {
     return user;
   }
 
-  async login(dto: LoginDto) {
+  async login(dto: LoginDto, ip: string) {
     const normalizedEmail = dto.email.trim().toLowerCase();
 
+    const emailKey = createHash('sha256').update(normalizedEmail).digest('hex');
+    const [ipAttempts, accountAttempts] = await Promise.all([
+      this.redisService.countWindow('login:ip:' + ip, 60),
+      this.redisService.countWindow('login:account:' + emailKey, 60),
+    ]);
+    if (ipAttempts > 20 || accountAttempts > 10)
+      throw new BusinessException(
+        ErrorCode.BAD_REQUEST,
+        'Vui lòng thử lại sau một phút',
+        429,
+      );
     const user = await this.prisma.user.findUnique({
       where: { email: normalizedEmail },
     });
@@ -112,7 +132,11 @@ export class AuthService {
       );
     }
 
-    const tokens = await this.issueTokenPair(user.id, user.email);
+    const tokens = await this.issueTokenPair(
+      user.id,
+      user.email,
+      user.sessionVersion,
+    );
 
     return {
       ...tokens,
@@ -141,9 +165,17 @@ export class AuthService {
     }
 
     const redisKey = this.refreshTokenKey(payload.sub, payload.tokenId);
-    const exists = await this.redisService.exists(redisKey);
+    const exists = await this.redisService.del(redisKey);
+    const account = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: { sessionVersion: true },
+    });
 
-    if (!exists) {
+    if (
+      !exists ||
+      !account ||
+      account.sessionVersion !== (payload.version ?? 0)
+    ) {
       throw new BusinessException(
         ErrorCode.TOKEN_INVALID_OR_EXPIRED,
         'Refresh token đã bị thu hồi hoặc không tồn tại',
@@ -151,10 +183,11 @@ export class AuthService {
       );
     }
 
-    // Rotate refresh token: revoke old token before issuing new pair
-    await this.redisService.del(redisKey);
-
-    return this.issueTokenPair(payload.sub, payload.email);
+    return this.issueTokenPair(
+      payload.sub,
+      payload.email,
+      account.sessionVersion,
+    );
   }
 
   async logout(user: AuthenticatedUser, dto: LogoutDto) {
@@ -183,17 +216,17 @@ export class AuthService {
     return { loggedOut: true };
   }
 
-  private async issueTokenPair(userId: number, email: string) {
+  private async issueTokenPair(userId: number, email: string, version: number) {
     const jti = randomUUID();
     const tokenId = randomUUID();
 
     const [accessToken, refreshToken] = await Promise.all([
       this.jwtService.signAsync(
-        { sub: userId, email, jti },
+        { sub: userId, email, jti, version },
         { secret: this.accessSecret, expiresIn: this.accessTtlSeconds },
       ),
       this.jwtService.signAsync(
-        { sub: userId, email, tokenId },
+        { sub: userId, email, tokenId, version },
         { secret: this.refreshSecret, expiresIn: this.refreshTtlSeconds },
       ),
     ]);
@@ -214,10 +247,7 @@ export class AuthService {
     return `refresh_token:${userId}:${tokenId}`;
   }
 
-  private parseDurationToSeconds(
-    raw: string,
-    fallbackSeconds: number,
-  ): number {
+  private parseDurationToSeconds(raw: string, fallbackSeconds: number): number {
     const trimmed = raw.trim();
     const match = /^(\d+)([smhd]?)$/i.exec(trimmed);
     if (!match) {
