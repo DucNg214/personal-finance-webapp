@@ -1,27 +1,19 @@
-import { ValidateIf } from 'class-validator';
 import { WalletType } from '@prisma/client';
 import {
   IsBoolean,
   IsEnum,
+  IsInt,
   IsNotEmpty,
+  IsNumber,
+  IsPositive,
   IsString,
+  Max,
   MaxLength,
+  Min,
+  ValidateIf,
 } from 'class-validator';
 
-import { IsNumber, IsInt, IsPositive, Min, Max } from 'class-validator';
 export class UpdateWalletDto {
-  @ValidateIf((_object, value) => value !== undefined)
-  @IsBoolean()
-  confirmLegacyVnd?: boolean;
-  @ValidateIf((_object, value) => value !== undefined)
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @IsPositive()
-  creditLimit?: number;
-  @ValidateIf((_object, value) => value !== undefined)
-  @IsInt()
-  @Min(1)
-  @Max(31)
-  closingDay?: number;
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @IsNotEmpty({ message: 'Tên ví không được để trống' })
@@ -37,4 +29,19 @@ export class UpdateWalletDto {
   @ValidateIf((_object, value) => value !== undefined)
   @IsBoolean()
   isArchived?: boolean;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsPositive()
+  creditLimit?: number;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(31)
+  closingDay?: number;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsBoolean()
+  confirmLegacyVnd?: boolean;
 }

@@ -1,13 +1,13 @@
-import { Max } from 'class-validator';
-import { ValidateIf } from 'class-validator';
 import { Transform } from 'class-transformer';
 import {
   IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 
 export class UpdateCategoryDto {
@@ -19,7 +19,9 @@ export class UpdateCategoryDto {
 
   @IsOptional()
   @Transform(({ value }) =>
-    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value)
+      ? Number(value)
+      : value,
   )
   @IsInt({ message: 'parentId phải là số nguyên dương' })
   @Min(1, { message: 'parentId phải lớn hơn hoặc bằng 1' })

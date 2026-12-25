@@ -1,6 +1,5 @@
-import { ValidateIf } from 'class-validator';
 import { TransactionType } from '@prisma/client';
-import { IsEnum } from 'class-validator';
+import { IsEnum, ValidateIf } from 'class-validator';
 
 export class QueryCategoryDto {
   @ValidateIf((_object, value) => value !== undefined)

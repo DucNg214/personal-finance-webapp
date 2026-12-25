@@ -1,5 +1,3 @@
-import { Max } from 'class-validator';
-import { ValidateIf } from 'class-validator';
 import { TransactionType } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import {
@@ -7,8 +5,10 @@ import {
   IsInt,
   IsNotEmpty,
   IsString,
+  Max,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 
 export class CreateCategoryDto {
@@ -24,7 +24,9 @@ export class CreateCategoryDto {
 
   @ValidateIf((_object, value) => value !== undefined)
   @Transform(({ value }) =>
-    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : value,
+    typeof value === 'string' && /^-?\d+(?:\.\d{1,2})?$/.test(value)
+      ? Number(value)
+      : value,
   )
   @IsInt({ message: 'parentId phải là số nguyên dương' })
   @Min(1, { message: 'parentId phải lớn hơn hoặc bằng 1' })
